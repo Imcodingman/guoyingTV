@@ -367,7 +367,8 @@ class AccountController(private val activity: Activity, private val play: (Cloud
                     result.fold(
                         {
                             unconfirmedFavorites.clear()
-                            FavoriteState(it, loaded = true, message = "已读取 ${it.size} 部账户收藏")
+                            FavoriteState(it, loaded = true, message =
+                                if (it.isEmpty()) "暂无账号收藏，可在详情页添加" else "已读取 ${it.size} 部账户收藏")
                         },
                         { favorites.copy(loading = false, message = "读取失败：${safeError(it)}") },
                     )

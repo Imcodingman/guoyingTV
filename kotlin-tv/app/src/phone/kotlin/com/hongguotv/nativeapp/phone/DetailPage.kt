@@ -155,8 +155,16 @@ internal class DetailPage(host: PhoneActivity, private val series: Series) : Pho
         val account = host.account
         if (!account.signedIn) return account.show()
         if (!account.favoriteState().loaded || account.favoriteNeedsRefresh(series.id)) return account.refreshFavorites()
-        account.changeFavorite(series, !account.accountFavorite(series.id)) {
-            Toast.makeText(host, it, Toast.LENGTH_SHORT).show()
+        val add = !account.accountFavorite(series.id)
+        account.changeFavorite(series, add) feedback@{ result ->
+            if (host.isDestroyed || host.isFinishing || host.visiblePage() !== this) return@feedback
+            if (account.favoriteNeedsRefresh(series.id) || account.accountFavorite(series.id) != add) {
+                AlertDialog.Builder(host).setTitle("账号收藏未确认").setMessage(result)
+                    .setPositiveButton("刷新列表") { _, _ -> account.refreshFavorites() }
+                    .setNegativeButton("关闭", null).show()
+            } else {
+                Toast.makeText(host, result, Toast.LENGTH_LONG).show()
+            }
         }
     }
 

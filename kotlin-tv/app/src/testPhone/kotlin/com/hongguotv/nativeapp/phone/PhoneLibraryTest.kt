@@ -20,6 +20,14 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [23, 26], qualifiers = "w360dp-h640dp-port")
 @LooperMode(LooperMode.Mode.PAUSED)
 class PhoneLibraryTest {
+    @Test fun emptyAccountShelfRequiresExplicitSuccessAndNull() {
+        fun parse(raw: String) = CloudAccountClient.parseFavorites(org.json.JSONObject(raw))
+        assertTrue(parse("""{"code":0,"data":null}""").isEmpty())
+        for (invalid in listOf("""{"code":0}""", """{"data":null}""", """{"code":1,"data":null}""", """{"code":0,"data":{}}""")) {
+            assertThrows(java.io.IOException::class.java) { parse(invalid) }
+        }
+    }
+
     private fun View.descendants(): Sequence<View> = sequence {
         yield(this@descendants)
         if (this@descendants is ViewGroup) {

@@ -28,13 +28,13 @@
 
 「收藏」包含「本机收藏 / 账户收藏」，进入时记住上次来源；观看历史也独立记住来源。原本机收藏和观看记录无需迁移，不自动导入或上传。
 
-账户收藏使用 `/reading/bookapi/bookshelf/video/info/v1/`，解析 `data.video_shelf_info`；参考公开协议 [HGTV Account.kt](https://github.com/charlie901208/HGTV/blob/feat/phone-login/android/core/src/main/kotlin/com/hgtv/star/core/Account.kt)。账户收藏读取只验证了请求及样例解析，尚待用户以实际账号核对。接口返回批次的分页契约尚未验证，不宣称覆盖账号全部收藏。
+账户收藏使用 `/reading/bookapi/bookshelf/video/info/v1/`，解析 `data.video_shelf_info`，参考 [HGTV Account.kt](https://github.com/charlie901208/HGTV/blob/main/android/core/src/main/kotlin/com/hgtv/star/core/Account.kt)。手机版真机确认空收藏账号可以返回 `code=0` 且 `data=null`。只在明确成功时把该空值视为零条，缺字段、类型不符或接口失败仍报错。接口返回批次的分页契约尚未验证，不宣称覆盖账号全部收藏。
 
 长按菜单和详情页分别提供本机收藏、账户收藏操作。账户增删使用 `/reading/bookapi/bookshelf/video/update/v1/`，`book_type=2`，操作码 0 加入、1 取消；不调用小说书架 add 接口。协议参考 HGTV 公开 videoShelf 实现，平台实际接受情况仍需手机核对。
 
 账户操作先确认目标账号，随后读最新列表，确有必要时才发一次写请求，再回读列表；添加需看到目标作品，取消需目标从本次读取的列表消失。成功文案描述回读结果，不将 code=0 单独视为成功。回读失败或列表未变化时提示未确认，需用户主动刷新后才允许再次提交；禁止网络层自动重试写请求。不自动搬运本机收藏。确认框在账号切换后失效。
 
-列表分页契约未验证，取消后的缺席只能说明本次读取列表未包含目标；必要时仍需手机核对。新写接口经过请求模型和模拟回读测试，尚待用户账号实机验收。
+列表分页契约未验证，取消后的缺席只能说明本次读取列表未包含目标。手机版真机测试时添加账号收藏返回错误码 `101144`，重新读取后列表仍为空，没有执行取消。该结果不能证明登录失效，账号历史可正常读取，播放进度上传后重启可回读。
 
 读取失败保留同一账号上次成功数据并提示错误；退出或切换账号立即清空。请求和结果均校验会话代次，旧账号迟到结果不能覆盖新账号。账户数据不写入本机片单或导出备份。
 

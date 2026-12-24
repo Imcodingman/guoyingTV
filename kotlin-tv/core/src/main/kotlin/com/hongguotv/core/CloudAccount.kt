@@ -403,6 +403,8 @@ class CloudAccountClient(private val http: OkHttpClient) {
         }
 
         fun parseFavorites(raw: JSONObject): List<CloudFavorite> {
+            // 空收藏账号可能返回成功和显式 null，缺少字段或请求失败不能当成空列表。
+            if (raw.optInt("code", -1) == 0 && raw.has("data") && raw.isNull("data")) return emptyList()
             val data = raw.optJSONObject("data") ?: throw IOException("账户收藏数据格式已变化")
             if (!data.has("video_shelf_info")) throw IOException("账户收藏列表格式已变化")
             val rows =
