@@ -7,6 +7,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import okhttp3.OkHttpClient
@@ -158,7 +160,12 @@ object UpdateFiles {
                 output.fd.sync()
             }
             if (!verify(partial, update)) throw IOException("安装包校验未通过，请重新下载")
-            if (!partial.renameTo(destination)) throw IOException("无法保存安装包")
+            if (File.separatorChar == '\\') {
+                // Windows 的 renameTo 不覆盖已有文件，校验成功后仍需原子替换旧包。
+                Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            } else if (!partial.renameTo(destination)) {
+                throw IOException("无法保存安装包")
+            }
         } finally {
             partial.delete()
         }

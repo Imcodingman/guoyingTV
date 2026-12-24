@@ -497,7 +497,7 @@ internal class PlayerPage(
                 qualityButton.text = this.quality.ifBlank { "清晰度" }
                 status.text = "正在缓冲…"
                 val source = episodeSource(opened.video, id)
-                        player.setPlaybackSpeed(if (host.library.isLoaded) host.library.playbackSpeed else 1f)
+                player.setPlaybackSpeed(if (host.library.isLoaded) host.library.playbackSpeed else 1f)
                 speedButton.text = PlaybackSpeed.label(player.playbackParameters.speed)
                 player.setMediaSource(source)
                 player.seekTo(position.coerceAtLeast(0))
