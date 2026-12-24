@@ -19,6 +19,8 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.Detail
+import com.hongguotv.nativeapp.AccountController
+import com.hongguotv.nativeapp.DetailResume
 import com.hongguotv.core.PlaybackDeviceSession
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.ArtworkLoader
@@ -30,7 +32,9 @@ internal abstract class PhonePage(val host: PhoneActivity) {
     val work = PageWork(host)
     abstract val view: View
 
-    /** Page became the visible, foreground page. */
+    // 只通知当前页面，避免刷新账号时重新启动播放。
+    open fun onLibraryChanged() {}
+
     open fun onShow() {}
 
     /** Page was covered, left, or the activity paused. */
@@ -46,6 +50,7 @@ class PhoneActivity : Activity() {
     internal val main = Handler(Looper.getMainLooper())
     internal val io = Executors.newFixedThreadPool(4) { task -> Thread(task, "guoying-phone-io") }
     internal val repository = ContentRepository(playbackSession = PlaybackDeviceSession.shared)
+    internal lateinit var account: AccountController
     internal lateinit var library: Library
     internal lateinit var artwork: ArtworkLoader
 
@@ -60,6 +65,8 @@ class PhoneActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         CodecCapabilities.init(this)
+        account = AccountController(this) { play(it.series, source = ResumeSource.ACCOUNT) }
+        account.onHistoryChanged = { visiblePage()?.onLibraryChanged() }
         library = Library(this)
         artwork = ArtworkLoader(this)
         root = FrameLayout(this).apply { setBackgroundColor(PhoneStyle.background) }
@@ -83,7 +90,7 @@ class PhoneActivity : Activity() {
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             WindowInsetsCompat.CONSUMED
         }
-        library.loadAsync { if (!isDestroyed) (visiblePage() as? MinePage)?.onShow() }
+        library.loadAsync { if (!isDestroyed) visiblePage()?.onLibraryChanged() }
         switchTab(0)
     }
 
@@ -144,9 +151,18 @@ class PhoneActivity : Activity() {
 
     internal fun openDetail(series: Series) = push(DetailPage(this, series))
 
-    /** Starts full playback; with no [detail] the page loads it and resumes local progress. */
-    internal fun play(series: Series, detail: Detail? = null, episode: Int? = null) =
-        push(PlayerPage(this, series, detail, episode))
+    internal fun play(series: Series, detail: Detail? = null, episode: Int? = null,
+                      source: ResumeSource = ResumeSource.LATEST) =
+        push(PlayerPage(this, series, detail, episode, source))
+
+    internal fun resume(data: Detail, source: ResumeSource): DetailResume.Decision {
+        val local = if (library.isLoaded) library.progress(data.series.id) else null
+        val snapshot = DetailResume().apply {
+            scope = account.historyScope
+            if (source != ResumeSource.LOCAL) cloud = account.progress(data.series.id)
+        }
+        return snapshot.resolve(data, local, account.signedIn, account.historyScope, source == ResumeSource.ACCOUNT)
+    }
 
     @Deprecated("Phone back navigation is handled by the page stack")
     override fun onBackPressed() {
@@ -181,6 +197,8 @@ class PhoneActivity : Activity() {
         stack.toList().forEach { it.destroy() }
         stack.clear()
         tabs.forEach { it?.destroy() }
+        account.onHistoryChanged = null
+        account.destroy()
         library.close()
         artwork.close()
         main.removeCallbacksAndMessages(null)
@@ -190,3 +208,5 @@ class PhoneActivity : Activity() {
         super.onDestroy()
     }
 }
+
+internal enum class ResumeSource { LOCAL, ACCOUNT, LATEST }

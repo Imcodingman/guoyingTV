@@ -17,6 +17,7 @@ internal class PosterGrid(
     private val onClick: (Series) -> Unit,
     private val onEnd: () -> Unit = {},
     private val badge: (Series) -> String = { it.badge },
+    private val onLongClick: ((Series) -> Unit)? = null,
     private val corner: (Series) -> String? = { null },
 ) {
     private var items = emptyList<Series>()
@@ -58,6 +59,7 @@ internal class PosterGrid(
                 card.corner.visibility = if (tag.isNullOrBlank()) View.GONE else View.VISIBLE
                 host.artwork.load(card.cover, item.cover, widthPx = width, heightPx = (width / PhoneStyle.POSTER_ASPECT).toInt())
                 card.setOnClickListener { onClick(item) }
+                onLongClick?.let { action -> card.setOnLongClickListener { action(item); true } }
             }
         }
 

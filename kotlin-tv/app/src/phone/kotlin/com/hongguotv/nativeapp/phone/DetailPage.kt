@@ -3,6 +3,10 @@ package com.hongguotv.nativeapp.phone
 
 // 剧集详情：封面、简介、收藏、继续观看，以及全部分集网格。
 
+import android.app.AlertDialog
+import android.widget.Toast
+import com.hongguotv.core.RelatedWork
+import com.hongguotv.core.RelatedWorks
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -25,6 +29,10 @@ internal class DetailPage(host: PhoneActivity, private val series: Series) : Pho
                 addView(body, lp(-1, 0).apply { weight = 1f })
             }, frame())
         }
+    private var related: List<RelatedWork>? = null
+    private val relatedButton = host.pill("其他季与相关作品") { showRelated() }
+    private val accountButton = host.pill("账号收藏") { changeFavorite() }
+    private var favoriteScope = -1
     private var comments: CommentSheet? = null
     private var playButton: TextView? = null
     private var grid: EpisodeGrid? = null
@@ -37,7 +45,10 @@ internal class DetailPage(host: PhoneActivity, private val series: Series) : Pho
         body.removeAllViews()
         body.addView(host.label("正在加载剧集…", 15f, PhoneStyle.muted).apply { gravity = Gravity.CENTER }, lp(-1, -1))
         work.run(
-            { host.repository.detail(series.id) },
+            {
+                val data = host.repository.detail(series.id)
+                if (data.series.title.isBlank()) data.copy(series = series) else data
+            },
             { result ->
                 detail = result
                 render(result)
@@ -94,6 +105,12 @@ internal class DetailPage(host: PhoneActivity, private val series: Series) : Pho
         actions.addView(favorite, lp(host.dp(80), -2).apply { rightMargin = host.dp(10) })
         actions.addView(host.pill("评论") { showComments(data) }, lp(host.dp(80), -2))
         body.addView(actions)
+        body.addView(host.row().apply {
+            addView(relatedButton, lp(0).apply { weight = 1f; rightMargin = host.dp(8) })
+            addView(accountButton, lp(-2))
+        }, lp().apply { bottomMargin = host.dp(12) })
+        refreshAccount()
+        loadRelated()
         body.addView(host.label("选集", 16f, bold = true))
         val episodes = EpisodeGrid(host, data.episodes.size, currentEpisode(data)) { index -> host.play(series, data, index) }
         grid = episodes
@@ -104,16 +121,81 @@ internal class DetailPage(host: PhoneActivity, private val series: Series) : Pho
         refreshResume()
     }
 
+    private fun loadRelated() {
+        relatedButton.isEnabled = false
+        relatedButton.text = "正在查找其他季…"
+        val current = detail?.series ?: series
+        work.run({
+            RelatedWorks.ordered(current, host.repository.related(current.id).filter { it.series.id != current.id })
+        }, { rows ->
+            related = rows
+            relatedButton.isEnabled = rows.isNotEmpty()
+            relatedButton.text = if (rows.isEmpty()) "暂无相关作品" else "其他季与相关作品 · ${rows.size}"
+        }, {
+            relatedButton.isEnabled = true
+            relatedButton.text = "相关作品加载失败，重试"
+        })
+    }
+
+    private fun showRelated() {
+        val rows = related ?: return loadRelated()
+        val labels = rows.map { row ->
+            listOf(row.series.title, row.season, if (row.upcoming) "待上线" else "")
+                .filter(String::isNotBlank).joinToString(" · ")
+        }
+        AlertDialog.Builder(host).setTitle("其他季与相关作品")
+            .setItems(labels.toTypedArray()) { _, index ->
+                val row = rows[index]
+                if (row.upcoming) Toast.makeText(host, "这部作品尚未上线", Toast.LENGTH_SHORT).show()
+                else host.openDetail(row.series)
+            }.show()
+    }
+
+    private fun changeFavorite() {
+        val account = host.account
+        if (!account.signedIn) return account.show()
+        if (!account.favoriteState().loaded || account.favoriteNeedsRefresh(series.id)) return account.refreshFavorites()
+        val add = !account.accountFavorite(series.id)
+        account.changeFavorite(series, add) feedback@{ result ->
+            if (host.isDestroyed || host.isFinishing || host.visiblePage() !== this) return@feedback
+            if (account.favoriteNeedsRefresh(series.id) || account.accountFavorite(series.id) != add) {
+                AlertDialog.Builder(host).setTitle("账号收藏未确认").setMessage(result)
+                    .setPositiveButton("刷新列表") { _, _ -> account.refreshFavorites() }
+                    .setNegativeButton("关闭", null).show()
+            } else {
+                Toast.makeText(host, result, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun refreshAccount() {
+        val account = host.account
+        if (account.signedIn && favoriteScope != account.historyScope) {
+            favoriteScope = account.historyScope
+            if (!account.favoriteState().loaded) account.refreshFavorites()
+        }
+        val state = account.favoriteState()
+        accountButton.isEnabled = !state.loading
+        accountButton.text = when {
+            !account.signedIn -> "登录后收藏"
+            state.loading -> "读取中…"
+            !state.loaded || account.favoriteNeedsRefresh(series.id) -> "刷新账号收藏"
+            account.accountFavorite(series.id) -> "取消账号收藏"
+            else -> "加入账号收藏"
+        }
+    }
+
     private fun currentEpisode(data: Detail): Int {
-        val progress = if (host.library.isLoaded) host.library.progress(series.id) else null
-        return progress?.let { data.episodes.indexOf(it.episodeId) }?.takeIf { it >= 0 } ?: -1
+        if (data.episodes.isEmpty()) return -1
+        val resume = host.resume(data, ResumeSource.LATEST)
+        return if (resume.progress == null) -1 else resume.target.index
     }
 
     private fun refreshResume() {
         val data = detail ?: return
         val index = currentEpisode(data)
         playButton?.text = if (index >= 0) "▶ 继续看第 ${index + 1} 集" else "▶ 开始播放"
-        if (index >= 0) grid?.mark(index)
+        grid?.mark(index)
     }
 
     /** Comments for the episode the viewer would continue from (first episode when not started). */
@@ -140,7 +222,12 @@ internal class DetailPage(host: PhoneActivity, private val series: Series) : Pho
         return true
     }
 
-    override fun onShow() = refreshResume()
+    override fun onLibraryChanged() {
+        refreshAccount()
+        refreshResume()
+    }
+
+    override fun onShow() = onLibraryChanged()
 
     override fun destroy() {
         super.destroy()

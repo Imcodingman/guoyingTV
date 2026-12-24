@@ -367,7 +367,8 @@ class AccountController(private val activity: Activity, private val play: (Cloud
                     result.fold(
                         {
                             unconfirmedFavorites.clear()
-                            FavoriteState(it, loaded = true, message = "已读取 ${it.size} 部账户收藏")
+                            FavoriteState(it, loaded = true, message =
+                                if (it.isEmpty()) "暂无账号收藏，可在详情页添加" else "已读取 ${it.size} 部账户收藏")
                         },
                         { favorites.copy(loading = false, message = "读取失败：${safeError(it)}") },
                     )
@@ -486,7 +487,7 @@ class AccountController(private val activity: Activity, private val play: (Cloud
                         AlertDialog.Builder(activity)
                             .setTitle("账号同步状态")
                             .setMessage(
-                                "$status\n\n登录后，电视播放的进度会自动上传。手机记录可从「云端继续观看」打开。平台接口可能变化，首次使用请对照手机核对集数和时间。\n本机历史与云端记录分别保留；退出登录会停止上传。"
+                                "$status\n\n登录后，本机播放进度会尝试自动上传。账号记录可从「云端继续观看」打开。平台接口可能变化，首次使用请对照手机核对集数和时间。\n本机历史与云端记录分别保留；退出登录会停止上传。"
                             )
                             .setPositiveButton("关闭", null)
                     )
