@@ -21,8 +21,8 @@ android {
         applicationId = "io.github.tsukiyo_zero.guoyingtv"
         minSdk = 23
         targetSdk = 36
-        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: 57
-        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: "0.1.16"
+        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: 87
+        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: "0.1.46"
     }
     buildFeatures { buildConfig = true }
     // tv：原电视版；phone：竖屏手机版，独立包名，可与电视版同时安装，不含应用内更新。
@@ -53,6 +53,10 @@ android {
         }
     }
     buildTypes {
+        getByName("debug") {
+            // 测试版独立包名（debug 签名），与电视上安装的正式版并存互不覆盖。
+            applicationIdSuffix = ".debug"
+        }
         getByName("release") {
             // 没有正式签名配置时退回调试签名，便于本地自用构建。
             signingConfig =
@@ -76,6 +80,7 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.robolectric:robolectric:4.14.1") {
         // API 23 tests use legacy graphics, without the cross-platform native renderer.
         exclude(group = "org.robolectric", module = "nativeruntime-dist-compat")
@@ -86,6 +91,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation(project(":core")) { exclude(group = "org.json") }
     implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
     "phoneImplementation"("androidx.recyclerview:recyclerview:1.3.2")
     "phoneImplementation"("androidx.viewpager2:viewpager2:1.1.0")

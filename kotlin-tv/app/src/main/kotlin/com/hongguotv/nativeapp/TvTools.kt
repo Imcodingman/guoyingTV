@@ -64,6 +64,8 @@ class TvTools(private val activity: Activity) {
             }
         }
         next.show()
+        next.window?.setBackgroundDrawable(TvVisual.panel(activity, modal = true))
+        next.window?.setDimAmount(.6f)
     }
 
     fun close() {
@@ -106,22 +108,86 @@ class TvTools(private val activity: Activity) {
         onChoice: (Int) -> Unit,
         extra: String? = null,
         compact: Boolean = false,
+        selected: Int = -1,
         onExtra: () -> Unit = {},
     ) {
-        val builder =
-            AlertDialog.Builder(activity)
-                .setTitle(title)
-                .setItems(labels.toTypedArray()) { _, index -> onChoice(index) }
-                .setNegativeButton("取消", null)
-        if (extra != null) builder.setNeutralButton(extra) { _, _ -> onExtra() }
-        val next = builder.create()
+        require(labels.isNotEmpty())
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(14))
+            background = TvVisual.panel(activity, modal = true)
+        }
+        content.addView(label(title, 21f).apply {
+            setTextColor(TvStyle.text)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), dp(14))
+        })
+        val scroll = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+            isFillViewport = false
+        }
+        val list = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list)
+        content.addView(scroll)
+        val choices = mutableListOf<View>()
+        lateinit var next: AlertDialog
+        fun choice(value: String, checked: Boolean, action: () -> Unit) {
+            val row = LinearLayout(activity).apply {
+                id = View.generateViewId()
+                tag = "choice-${choices.size}"
+                gravity = Gravity.CENTER_VERTICAL
+                isFocusable = true
+                isFocusableInTouchMode = true
+                isClickable = true
+                minimumHeight = dp(48)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                contentDescription = value + if (checked) "，当前已选" else ""
+            }
+            val name = label(value, 16f).apply { setPadding(0, 0, dp(8), 0) }
+            val marker = label(if (checked) "✓" else "", 18f).apply {
+                gravity = Gravity.CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setPadding(0, 0, 0, 0)
+            }
+            row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(marker, LinearLayout.LayoutParams(dp(26), -2))
+            fun paint(focused: Boolean) {
+                row.background = TvVisual.row(activity, focused, checked)
+                name.setTextColor(TvVisual.primary)
+                marker.setTextColor(TvVisual.accent)
+            }
+            paint(false)
+            row.setOnFocusChangeListener { _, focused -> paint(focused) }
+            row.setOnClickListener { next.dismiss(); action() }
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+            choices += row
+        }
+        labels.forEachIndexed { index, value -> choice(value, index == selected) { onChoice(index) } }
+        if (extra != null) choice(extra, false, onExtra)
+        choices.forEachIndexed { index, view ->
+            view.nextFocusUpId = choices[maxOf(0, index - 1)].id
+            view.nextFocusDownId = choices[minOf(choices.lastIndex, index + 1)].id
+            view.nextFocusLeftId = view.id
+            view.nextFocusRightId = view.id
+        }
+        content.addView(label("确定选择 · 返回取消", 12f).apply {
+            setTextColor(TvStyle.muted)
+            setPadding(dp(8), dp(8), dp(8), 0)
+        })
+        next = AlertDialog.Builder(activity).create()
+        next.setView(content, 0, 0, 0, 0)
         open(next, anchor)
-        if (compact)
-            next.window?.setLayout(
-                minOf(dp(620), (activity.resources.displayMetrics.widthPixels * .78f).toInt()),
-                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-        next.listView.requestFocus()
+        next.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        next.window?.setDimAmount(.6f)
+        val width = minOf(dp(if (compact) 440 else 480), (activity.resources.displayMetrics.widthPixels * .82f).toInt())
+        content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val height = minOf(content.measuredHeight, (activity.resources.displayMetrics.heightPixels * .84f).toInt())
+        scroll.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        next.window?.setLayout(width, height)
+        val target = choices[selected.takeIf { it in labels.indices } ?: 0]
+        target.requestFocus()
+        target.post { if (next.isShowing) scroll.requestChildFocus(list, target) }
     }
 
     fun chooseGrid(
@@ -156,13 +222,7 @@ class TvTools(private val activity: Activity) {
                         contentDescription = value
                         fun paint(focused: Boolean) {
                             setTextColor(if (index == selected) TvStyle.accent else TvStyle.text)
-                            background =
-                                TvStyle.shape(
-                                    activity,
-                                    if (index == selected) TvStyle.raised else TvStyle.surface,
-                                    if (focused) TvStyle.accent
-                                    else android.graphics.Color.TRANSPARENT,
-                                )
+                            background = TvStyle.card(activity, focused, index == selected)
                         }
                         paint(false)
                         setOnFocusChangeListener { _, focused -> paint(focused) }
@@ -207,19 +267,19 @@ class TvTools(private val activity: Activity) {
         choices.getOrNull(selected.coerceAtLeast(0))?.requestFocus()
     }
 
-    fun episodePicker(count: Int, current: Int, anchor: View?, select: (Int) -> Unit) {
+    fun episodePicker(count: Int, current: Int, anchor: View?, play: (Int) -> Unit, select: (Int) -> Unit) {
         val content = column()
         var digits = (current + 1).toString()
         var replace = true
         val value = label(digits, 28f).apply { gravity = Gravity.CENTER }
         content.addView(value)
-        val error = label("定位到该集，再按确认播放", 14f)
+        val error = label("输入集数后可直接播放或定位到列表", 14f)
         content.addView(error)
         fun digit(key: String) {
             digits = if (replace) key else (digits + key).take(6)
             replace = false
             value.text = digits
-            error.text = "定位到该集，再按确认播放"
+            error.text = "输入集数后可直接播放或定位到列表"
         }
         fun erase() {
             digits = if (replace) "" else digits.dropLast(1)
@@ -244,7 +304,7 @@ class TvTools(private val activity: Activity) {
                             backgroundTintList =
                                 android.content.res.ColorStateList(
                                     arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()),
-                                    intArrayOf(Color.rgb(255, 99, 76), Color.rgb(31, 36, 47)),
+                                    intArrayOf(TvStyle.accent, TvStyle.surface),
                                 )
                             setOnClickListener {
                                 when (key) {
@@ -268,7 +328,8 @@ class TvTools(private val activity: Activity) {
                 .setTitle("跳转集数 · 1—$count")
                 .setView(ScrollView(activity).apply { addView(content) })
                 .setNegativeButton("取消", null)
-                .setPositiveButton("定位", null)
+                .setNeutralButton("定位", null)
+                .setPositiveButton("直接播放", null)
                 .create()
         next.setOnKeyListener { _, key, event ->
             when {
@@ -285,24 +346,28 @@ class TvTools(private val activity: Activity) {
             }
         }
         open(next, anchor)
-        val locate = next.getButton(AlertDialog.BUTTON_POSITIVE)
+        val locate = next.getButton(AlertDialog.BUTTON_NEUTRAL)
+        val direct = next.getButton(AlertDialog.BUTTON_POSITIVE)
         val cancel = next.getButton(AlertDialog.BUTTON_NEGATIVE)
         buttons.forEachIndexed { i, button ->
             button.nextFocusLeftId = buttons[if (i % 3 == 0) i else i - 1].id
             button.nextFocusRightId = buttons[if (i % 3 == 2) i else i + 1].id
             button.nextFocusUpId = buttons[if (i < 3) i else i - 3].id
-            button.nextFocusDownId = if (i < 9) buttons[i + 3].id else locate.id
+            button.nextFocusDownId = if (i < 9) buttons[i + 3].id else listOf(locate, cancel, direct)[i - 9].id
         }
-        locate.nextFocusUpId = buttons[10].id
-        cancel.nextFocusUpId = buttons[9].id
-        next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        locate.nextFocusUpId = buttons[9].id
+        cancel.nextFocusUpId = buttons[10].id
+        direct.nextFocusUpId = buttons[11].id
+        fun submit(action: (Int) -> Unit) {
             val target = EpisodeTarget.parse(digits, count)
             if (target == null) error.text = "请输入 1—$count 之间的集数"
             else {
                 next.dismiss()
-                select(target)
+                action(target)
             }
         }
+        direct.setOnClickListener { submit(play) }
+        locate.setOnClickListener { submit(select) }
         buttons.first().requestFocus()
     }
 
@@ -317,7 +382,16 @@ class TvTools(private val activity: Activity) {
             contentDescription = "二维码"
         }
 
-    fun phoneInput(anchor: View?, submit: (String) -> Unit) {
+    fun phoneInput(
+        anchor: View?,
+        inputTitle: String = "手机输入剧名",
+        pageTitle: String = "在电视上搜索",
+        pagePrompt: String = "输入剧名，电视会搜索全部短剧和漫剧。",
+        inputPlaceholder: String = "输入剧名或关键词",
+        extraFieldLabel: String? = null,
+        extraFieldPlaceholder: String? = null,
+        submit: (String?, String?) -> Unit,
+    ) {
         val addresses =
             runCatching {
                     LanInputAddresses.find(
@@ -329,14 +403,24 @@ class TvTools(private val activity: Activity) {
             info("手机输入", "未找到可用的 Wi-Fi 或网线局域网地址。请检查电视网络；手机和电视需要在可互通的局域网内。", anchor)
             return
         }
-        showPhoneInput(anchor, submit, addresses, 0)
+        showPhoneInput(
+            anchor, addresses, 0,
+            inputTitle, pageTitle, pagePrompt, inputPlaceholder,
+            extraFieldLabel, extraFieldPlaceholder, submit,
+        )
     }
 
     private fun showPhoneInput(
         anchor: View?,
-        submit: (String) -> Unit,
         addresses: List<LanInputAddress>,
         index: Int,
+        inputTitle: String,
+        pageTitle: String,
+        pagePrompt: String,
+        inputPlaceholder: String,
+        extraFieldLabel: String?,
+        extraFieldPlaceholder: String?,
+        submit: (String?, String?) -> Unit,
     ) {
         val selected = addresses[index]
         val content = column()
@@ -344,7 +428,7 @@ class TvTools(private val activity: Activity) {
         content.addView(status)
         val builder =
             AlertDialog.Builder(activity)
-                .setTitle("手机输入剧名")
+                .setTitle(inputTitle)
                 .setView(content)
                 .setNegativeButton("关闭", null)
                 .setPositiveButton("连接帮助", null)
@@ -359,7 +443,11 @@ class TvTools(private val activity: Activity) {
                     .setTitle("手机连接不上")
                     .setMessage(message)
                     .setPositiveButton("重新生成二维码") { _, _ ->
-                        showPhoneInput(anchor, submit, addresses, index)
+                        showPhoneInput(
+                            anchor, addresses, index,
+                            inputTitle, pageTitle, pagePrompt, inputPlaceholder,
+                            extraFieldLabel, extraFieldPlaceholder, submit,
+                        )
                     }
                     .setNegativeButton("关闭", null)
                     .create()
@@ -371,26 +459,37 @@ class TvTools(private val activity: Activity) {
                     "选择电视网络地址",
                     addresses.map { "${it.label} · ${it.address}" },
                     anchor,
-                    { chosen -> showPhoneInput(anchor, submit, addresses, chosen) },
+                    { chosen ->
+                        showPhoneInput(
+                            anchor, addresses, chosen,
+                            inputTitle, pageTitle, pagePrompt, inputPlaceholder,
+                            extraFieldLabel, extraFieldPlaceholder, submit,
+                        )
+                    },
                 )
             }
-        worker.execute {
+                worker.execute {
             try {
                 val session =
                     PhoneSearchServer(
                         selected.address,
-                        { query ->
+                        { query, extra ->
                             main.post {
                                 if (dialog === next) {
                                     next.dismiss()
-                                    submit(query)
+                                    submit(query, extra)
                                 }
                             }
                         },
                         { main.post { if (dialog === next) status.text = "二维码已过期，请关闭后重新打开。" } },
                         onConnected = {
-                            main.post { if (dialog === next) status.text = "手机已连接，请在手机上输入剧名并发送。" }
+                            main.post { if (dialog === next) status.text = "手机已连接，请在手机上输入并发送。" }
                         },
+                        pageTitle = pageTitle,
+                        pagePrompt = pagePrompt,
+                        inputPlaceholder = inputPlaceholder,
+                        extraFieldLabel = extraFieldLabel,
+                        extraFieldPlaceholder = extraFieldPlaceholder,
                     )
                 main.post {
                     if (dialog !== next) {
@@ -404,7 +503,7 @@ class TvTools(private val activity: Activity) {
                     val instructions = column()
                     instructions.addView(
                         label(
-                            "${selected.label} · ${selected.address}\n手机扫码后，用浏览器打开并发送剧名。\n需要同一局域网；二维码有效 5 分钟。",
+                            "${selected.label} · ${selected.address}\n手机扫码后，用浏览器打开并提交。\n需要同一局域网；二维码有效 5 分钟。",
                             16f,
                         )
                     )

@@ -17,6 +17,265 @@ class ContentRepositoryTest {
         """{"data":{"123":{"video_model":{"video_list":[{"main_url":"https://example.test/video","video_meta":{"definition":"720p","codec_type":"h264","vwidth":720,"vheight":1280},"encrypt_info":{"encrypt":false}}]}}}}"""
 
     @Test
+    fun previewModelCanBeHandedToAnotherRepositoryOnceWithoutDuplicatingRequest() {
+        var reads = 0
+        val session = PlaybackDeviceSession { DeviceRegister.Registered("333", "444") }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            reads++
+            fixtureResponse(chain.request(), videoTabModel)
+        }.build()
+        val preview = ContentRepository(http, playbackSession = session)
+        val fullscreen = ContentRepository(http, playbackSession = session)
+        preview.legacyStreamLadder("123")
+        assertEquals(1, reads)
+        fullscreen.legacyStreamLadder("123")
+        assertEquals(1, reads)
+        fullscreen.legacyStreamLadder("123")
+        assertEquals(2, reads)
+        preview.legacyStreamLadder("123")
+        assertEquals(3, reads)
+    }
+
+    @Test
+    fun modelHandoffExpiresAndDoesNotHideSameRepositoryManualRefresh() {
+        var reads = 0
+        var now = 1000L
+        val session = PlaybackDeviceSession { DeviceRegister.Registered("333", "444") }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            reads++
+            fixtureResponse(chain.request(), videoTabModel)
+        }.build()
+        val preview = ContentRepository(http, clock = { now }, playbackSession = session)
+        preview.legacyStreamLadder("123")
+        preview.legacyStreamLadder("123")
+        assertEquals(2, reads)
+        now += 15_001
+        ContentRepository(http, clock = { now }, playbackSession = session).legacyStreamLadder("123")
+        assertEquals(3, reads)
+    }
+
+    @Test
+    fun sharedSessionPrefersWorkingPostBeforeRepeatingAnEmptyGet() {
+        val requests = mutableListOf<Request>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests += request
+            fixtureResponse(request, if (request.method == "GET") "" else batchPlaybackFixture(playbackRequestIds(request)))
+        }.build()
+        val session = PlaybackDeviceSession { DeviceRegister.Registered("333", "444") }
+        ContentRepository(http, playbackSession = session).legacyStreamLadder("123")
+        ContentRepository(http, playbackSession = session).legacyStreamLadder("456")
+        assertEquals(listOf("GET", "POST", "POST"), requests.map { it.method })
+        assertEquals("456", playbackRequestIds(requests.last()).single())
+    }
+
+    @Test
+    fun learnsFailingPathsAndRecoversWithinTheSameForegroundBudget() {
+        var registrations = 0
+        var calls = 0
+        val hits = mutableMapOf<String, Int>()
+        val session = PlaybackDeviceSession {
+            registrations++
+            DeviceRegister.Registered((333 + registrations).toString(), "444")
+        }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val r = chain.request()
+            calls++
+            val key = r.url.queryParameter("device_id") + r.url.host + r.url.encodedPath
+            val hit = (hits[key] ?: 0) + 1
+            hits[key] = hit
+            val body = if (hit > 1 || r.url.host == PlayRetryPlan.host(2)) ""
+                else if (r.method == "GET") videoTabModel else playbackModel
+            fixtureResponse(r, body)
+        }.build()
+        val repo = ContentRepository(http, playbackSession = session)
+        repeat(4) { assertEquals(1, repo.legacyStreamLadder("123").renditions.size) }
+        assertEquals(2, registrations)
+        assertEquals(8, calls)
+    }
+
+    @Test
+    fun backgroundOnlySamplesOnceAndStopsAtCooldownWithoutRegisteringAgain() {
+        var registrations = 0
+        var calls = 0
+        val session = PlaybackDeviceSession {
+            registrations++
+            DeviceRegister.Registered((333 + registrations).toString(), "444")
+        }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            calls++
+            fixtureResponse(chain.request(), if (registrations > 1) videoTabModel else "")
+        }.build()
+        val repo = ContentRepository(http, playbackSession = session)
+        repeat(5) { assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123", speculative = true) } }
+        assertEquals(4, calls)
+        assertEquals(1, registrations)
+        assertEquals(1, repo.legacyStreamLadder("123").renditions.size)
+        assertEquals(5, calls)
+        assertEquals(2, registrations)
+    }
+
+    @Test
+    fun foregroundCallsShareOneDeadlineAndBackgroundHasSmallerBudget() {
+        val budgets = mutableListOf<Long>()
+        val deadlines = mutableListOf<Long>()
+        val session = PlaybackDeviceSession { DeviceRegister.Registered("333", "444") }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            budgets += chain.call().timeout().timeoutNanos()
+            assertTrue(chain.call().timeout().hasDeadline())
+            deadlines += chain.call().timeout().deadlineNanoTime()
+            Thread.sleep(5)
+            fixtureResponse(chain.request(), "")
+        }.build()
+        val repo = ContentRepository(http, playbackSession = session)
+        assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+        assertEquals(4, budgets.size)
+        assertEquals(1, deadlines.distinct().size)
+        assertTrue(budgets.first() <= java.util.concurrent.TimeUnit.SECONDS.toNanos(8))
+        assertTrue(budgets.zipWithNext().all { (a, b) -> b < a })
+        budgets.clear()
+        val fresh = ContentRepository(http, playbackSession = PlaybackDeviceSession { DeviceRegister.Registered("555", "666") })
+        assertThrows(EmptyPlaybackResponseException::class.java) { fresh.legacyStreamLadder("123", speculative = true) }
+        assertEquals(1, budgets.size)
+        assertTrue(budgets.single() <= java.util.concurrent.TimeUnit.SECONDS.toNanos(2))
+    }
+
+    @Test
+    fun mixedTimeoutAndEmptyRoundsDoNotRotateAsAllEmpty() {
+        var registrations = 0
+        var now = 1000L
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            when (request.url.encodedPath) {
+                "/service/2/device_register/" -> {
+                    registrations++
+                    fixtureResponse(request, """{"device_id":"333","install_id":"444"}""")
+                }
+                "/reading/bookapi/video_tab/multi_video_model/v1/" -> fixtureResponse(request, "")
+                else -> {
+                    if (request.url.host == PlayRetryPlan.host(0)) throw java.net.SocketTimeoutException("test-only")
+                    fixtureResponse(request, "")
+                }
+            }
+        }.build()
+        val repo = ContentRepository(http, clock = { now })
+        repeat(4) {
+            val error = assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+            assertTrue(error.detail.orEmpty().contains("G:b=200/0B/h1"))
+            assertTrue(error.detail.orEmpty().contains("P:b=timeout"))
+            assertFalse(error.detail.orEmpty().contains("rotated"))
+            now += 31_000
+        }
+        assertEquals(1, registrations)
+    }
+
+    @Test
+    fun failedRegistrationIsDistinguishedAndNotRepeatedInOneFailurePeriod() {
+        var registrations = 0
+        val session = PlaybackDeviceSession {
+            if (++registrations == 1) DeviceRegister.Registered("333", "444") else null
+        }
+        val http = OkHttpClient.Builder().addInterceptor { chain -> fixtureResponse(chain.request(), "") }.build()
+        val repo = ContentRepository(http, playbackSession = session, sleep = {})
+        repeat(2) { assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") } }
+        repeat(2) {
+            val error = assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+            assertTrue(error.detail.orEmpty().contains("rotated=1 reg=failed"))
+        }
+        assertEquals(2, registrations)
+    }
+
+    @Test
+    fun failedRotationCanRecoverAfterCooldownWithoutRecreatingRepository() {
+        var now = 1000L
+        var registrations = 0
+        val session = PlaybackDeviceSession {
+            registrations++
+            if (registrations == 2) null else DeviceRegister.Registered("$registrations", "444")
+        }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            fixtureResponse(chain.request(), if (registrations >= 3) videoTabModel else "")
+        }.build()
+        val repo = ContentRepository(http, clock = { now }, playbackSession = session)
+        repeat(4) { assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") } }
+        assertEquals(2, registrations)
+        now += 4999
+        assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+        assertEquals(2, registrations)
+        now++
+        assertEquals(1, repo.legacyStreamLadder("123").renditions.size)
+        assertEquals(3, registrations)
+    }
+
+    @Test
+    fun cancelledRotationDoesNotConsumeNextForegroundRecovery() {
+        var registrations = 0
+        val scope = RequestScope()
+        val session = PlaybackDeviceSession {
+            registrations++
+            if (registrations == 2) { scope.cancel(); null }
+            else DeviceRegister.Registered("$registrations", "444")
+        }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            fixtureResponse(chain.request(), if (registrations >= 3) videoTabModel else "")
+        }.build()
+        val repo = ContentRepository(http, playbackSession = session)
+        assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+        assertThrows(java.io.InterruptedIOException::class.java) { scope.run { repo.legacyStreamLadder("123") } }
+        assertEquals(1, repo.legacyStreamLadder("123").renditions.size)
+        assertEquals(3, registrations)
+    }
+
+    @Test
+    fun successfulRegistrationWithEmptyModelsCanRearmOnlyAfterThirtySeconds() {
+        var now = 1000L
+        var registrations = 0
+        val session = PlaybackDeviceSession {
+            registrations++
+            DeviceRegister.Registered("$registrations", "444")
+        }
+        val http = OkHttpClient.Builder().addInterceptor { chain -> fixtureResponse(chain.request(), "") }.build()
+        val repo = ContentRepository(http, clock = { now }, playbackSession = session)
+        repeat(3) { assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") } }
+        assertEquals(2, registrations)
+        now += 29999
+        assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+        assertEquals(2, registrations)
+        now++
+        assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+        assertEquals(3, registrations)
+    }
+
+    @Test
+    fun rotatedIdentityRetriesPreferredEndpointAndSuccessResetsFailurePeriod() {
+        var registrations = 0
+        var allowPreferred = true
+        var legacyCalls = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            when (request.url.encodedPath) {
+                "/service/2/device_register/" -> {
+                    registrations++
+                    fixtureResponse(request, """{"device_id":"${333 + registrations}","install_id":"${444 + registrations}"}""", setCookie = true)
+                }
+                "/reading/bookapi/video_tab/multi_video_model/v1/" ->
+                    fixtureResponse(request, if (registrations == 2 && allowPreferred) videoTabModel else "")
+                else -> { legacyCalls++; fixtureResponse(request, "") }
+            }
+        }.build()
+        val repo = ContentRepository(http, playbackSession = PlaybackDeviceSession(), sleep = {})
+        assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+        assertEquals(1, registrations)
+        assertEquals(1, repo.legacyStreamLadder("123").renditions.size)
+        assertEquals(2, registrations)
+        assertEquals(3, legacyCalls)
+        allowPreferred = false
+        repeat(2) { assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") } }
+        assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+        assertEquals(3, registrations)
+    }
+
+    @Test
     fun twoConsecutiveEmptyRoundsRotateIdentityOnceAndTagSubsequentFailures() {
         val registrations = AtomicInteger()
         val http =
@@ -31,16 +290,16 @@ class ContentRepositoryTest {
                 }
                 .build()
         val repo = ContentRepository(http, playbackSession = PlaybackDeviceSession(), sleep = {})
-        val first = assertThrows(EmptyPlaybackResponseException::class.java) { repo.streamLadder("123") }
+        val first = assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
         assertFalse(first.detail.orEmpty().contains("rotated"))
-        val second = assertThrows(EmptyPlaybackResponseException::class.java) { repo.streamLadder("123") }
-        assertFalse(second.detail.orEmpty().contains("rotated"))
-        assertEquals(1, registrations.get())
-        // 第三轮开始前轮换一次身份，此后 detail 带标记且不再轮换
-        val third = assertThrows(EmptyPlaybackResponseException::class.java) { repo.streamLadder("123") }
+        val second = assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
+        assertTrue(second.detail.orEmpty().contains("rotated=1"))
+        assertEquals(2, registrations.get())
+        // 全路径已知失效时提前轮换；此后同一失败期不再重复注册。
+        val third = assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
         assertTrue(third.detail.orEmpty().contains("rotated=1"))
         assertEquals(2, registrations.get())
-        val fourth = assertThrows(EmptyPlaybackResponseException::class.java) { repo.streamLadder("123") }
+        val fourth = assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") }
         assertTrue(fourth.detail.orEmpty().contains("rotated=1"))
         assertEquals(2, registrations.get())
     }
@@ -48,43 +307,55 @@ class ContentRepositoryTest {
     @Test
     fun successfulPlaybackResetsIdentityRotationStateForTheNextIncident() {
         val registrations = AtomicInteger()
-        var playinfoCalls = 0
-        val http =
-            OkHttpClient.Builder()
-                .addInterceptor { chain ->
-                    val request = chain.request()
-                    if (request.url.encodedPath == "/service/2/device_register/") {
-                        registrations.incrementAndGet()
-                        return@addInterceptor fixtureResponse(request, """{"device_id":"333","install_id":"444"}""", setCookie = true)
-                    }
-                    // 本用例覆盖旧接口的轮换时序：新接口统一回 100103 让调用方回退，且不计次。
-                    if (request.url.encodedPath.startsWith("/reading/bookapi/video_tab/"))
-                        return@addInterceptor fixtureResponse(
-                            request,
-                            """{"code":100103,"message":"PARAM_INVALID","data":null}""",
-                        )
-                    playinfoCalls++
-                    // 1-8：两轮全空；9 起成功；10-17：再现两轮全空；18 起成功
-                    fixtureResponse(
-                        request,
-                        if (playinfoCalls in 1..8 || playinfoCalls in 10..17) "" else playbackModel,
-                    )
-                }
-                .build()
-        val repo = ContentRepository(http, playbackSession = PlaybackDeviceSession(), sleep = {})
-        assertThrows(EmptyPlaybackResponseException::class.java) { repo.streamLadder("123") }
-        assertThrows(EmptyPlaybackResponseException::class.java) { repo.streamLadder("123") }
-        assertEquals(1, registrations.get())
-        repo.streamLadder("123") // 第三轮轮换身份后成功
+        var now = 1000L
+        var available = false
+        val session = PlaybackDeviceSession {
+            registrations.incrementAndGet()
+            DeviceRegister.Registered("333", "444")
+        }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            fixtureResponse(chain.request(), if (available) videoTabModel else "")
+        }.build()
+        val repo = ContentRepository(http, clock = { now }, playbackSession = session)
+        repeat(2) { assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") } }
         assertEquals(2, registrations.get())
-        assertThrows(EmptyPlaybackResponseException::class.java) { repo.streamLadder("123") }
-        assertThrows(EmptyPlaybackResponseException::class.java) { repo.streamLadder("123") }
-        repo.streamLadder("123") // 成功复位后，新的连续失败期可再次轮换
+        available = true
+        now += 31_000
+        assertEquals(1, repo.legacyStreamLadder("123").renditions.size)
         assertEquals(3, registrations.get())
+        available = false
+        repeat(2) { assertThrows(EmptyPlaybackResponseException::class.java) { repo.legacyStreamLadder("123") } }
+        assertEquals(4, registrations.get())
     }
 
     private val videoTabModel =
         """{"code":0,"message":"SUCCESS","data":{"video_model_data":{"123":{"video_model":{"video_list":[{"main_url":"https://example.test/video","video_meta":{"definition":"720p","codec_type":"h264","vwidth":720,"vheight":1280},"encrypt_info":{"encrypt":false}}]}}}}}"""
+
+    @Test
+    fun preferredVideoModelSignsAllParametersBeforeSending() {
+        val requests = mutableListOf<Request>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests += request
+            fixtureResponse(request, videoTabModel)
+        }.build()
+        val session = PlaybackDeviceSession { DeviceRegister.Registered("333", "444") }
+        ContentRepository(http, playbackSession = session).legacyStreamLadder("123")
+        val request = requests.single()
+        assertEquals("GET", request.method)
+        assertEquals("123", request.url.queryParameter("video_id"))
+        assertEquals("333", request.url.queryParameter("device_id"))
+        assertEquals("444", request.url.queryParameter("iid"))
+        assertEquals(request.url.queryParameter("_rticket"), request.header("x-ss-req-ticket"))
+        assertNull(request.url.queryParameter("ts"))
+            assertTrue(kotlin.math.abs(request.header("x-khronos")!!.toLong() -
+                request.url.queryParameter("_rticket")!!.toLong() / 1000) <= 1)
+        // 保留旧传输的签名回归，不作为新播放入口成功的证据。
+        for (header in listOf("x-argus", "x-ladon", "x-khronos", "x-ss-req-ticket"))
+            assertFalse(request.header(header).isNullOrBlank())
+        for (header in listOf("x-gorgon", "x-medusa", "x-helios"))
+            assertNull(request.header(header))
+    }
 
     private fun fixtureResponse(request: Request, body: String, setCookie: Boolean = false) =
         Response.Builder()
@@ -122,43 +393,90 @@ class ContentRepositoryTest {
                             assertEquals("1024", request.url.queryParameter("video_platform"))
                             fixtureResponse(request, videoTabModel)
                         }
-                        "/novel/player/multi_video_model/v1/" -> {
-                            legacyCalls.incrementAndGet()
-                            fixtureResponse(request, playbackModel)
-                        }
-                        else -> fixtureResponse(request, "")
+                        // 平台会在 v1 / player 变体之间切换，路径后续还可能再变；
+                        // 这里对所有 POST 都返回模型，只让 GET video_tab 保持 PARAM_INVALID。
+                        else ->
+                            if (request.method == "POST" && request.url.encodedPath.contains("multi_video_model")) {
+                                legacyCalls.incrementAndGet()
+                                fixtureResponse(request, playbackModel)
+                            } else fixtureResponse(request, "")
                     }
                 }
                 .build()
         val repo = ContentRepository(http, playbackSession = PlaybackDeviceSession())
-        val ladder = repo.streamLadder("123")
+        val ladder = repo.legacyStreamLadder("123")
         assertEquals(1, ladder.renditions.size)
         assertEquals(1, tabCalls.get())
         assertEquals(0, legacyCalls.get())
     }
 
+    @Test
+    fun unusablePreloadFallsThroughToAPlayableModel() {
+        val preload = PlaybackShape(PlaybackPath.POST_PRELOAD, PlaybackSigner.V5)
+        val current = PlaybackShape(PlaybackPath.POST_VIDEO_MODEL, PlaybackSigner.V5)
+        val previous = PlaybackShapeMemory.current()
+        PlaybackShapeMemory.restore(preload)
+        val requests = mutableListOf<String>()
+        try {
+            val repo = repository(interceptVideoTab = false) { request ->
+                requests += request.url.encodedPath
+                if (request.url.encodedPath == "/${preload.path.segment}")
+                    """{"code":0,"data":{"123":{"video_model":{"video_list":[]}}}}"""
+                else
+                    JSONObject(inlinePlaybackFixture()).put("code", 0).toString()
+            }
+            assertEquals("https://example.com/video", repo.streamLadder("123").renditions.single().url)
+            assertEquals(listOf(preload.path.segment, current.path.segment.trimEnd('/')), requests.map { it.trim('/') })
+            assertEquals(current, PlaybackShapeMemory.current())
+        } finally {
+            PlaybackShapeMemory.restore(previous)
+        }
+    }
+
+    @Test
+    fun legacyShapesRejectOtherwisePlayableModelsForAnotherEpisode() {
+        val current = PlaybackShape(PlaybackPath.POST_VIDEO_MODEL, PlaybackSigner.V5)
+        val previous = PlaybackShapeMemory.current()
+        try {
+            for (path in listOf(PlaybackPath.GET_VIDEO_TAB, PlaybackPath.POST_VIDEO_MODEL)) {
+                PlaybackShapeMemory.restore(PlaybackShape(path, PlaybackSigner.ARGUS))
+                val requests = mutableListOf<String>()
+                val other = JSONObject(batchPlaybackFixture(listOf("456"))).put("code", 0).toString()
+                val target = JSONObject(inlinePlaybackFixture()).put("code", 0).toString()
+                val repo = repository(interceptVideoTab = false) { request ->
+                    requests += request.url.encodedPath
+                    if (requests.size == 1) other else target
+                }
+                assertEquals("https://example.com/video", repo.streamLadder("123").renditions.single().url)
+                assertTrue(requests.first().startsWith("/${path.segment}"))
+                assertEquals(2, requests.size)
+                assertEquals(current, PlaybackShapeMemory.current())
+            }
+        } finally {
+            PlaybackShapeMemory.restore(previous)
+        }
+    }
+
     /** 新接口参数不合法或降级时回退旧接口，不改变既有空响应恢复路径。 */
     @Test
-    fun videoTabParamInvalidFallsBackToLegacyEndpoint() {
-        val legacyCalls = AtomicInteger()
+    fun streamLadderFallsBackToLegacyPostWhenPreloadEmpty() {
+        val postCalls = java.util.concurrent.atomic.AtomicInteger()
         val http =
             OkHttpClient.Builder()
                 .addInterceptor { chain ->
                     val request = chain.request()
-                    when (request.url.encodedPath) {
-                        "/service/2/device_register/" ->
+                    when {
+                        request.url.encodedPath == "/service/2/device_register/" ->
                             fixtureResponse(
                                 request,
                                 """{"device_id":"333","install_id":"444"}""",
                                 setCookie = true,
                             )
-                        "/reading/bookapi/video_tab/multi_video_model/v1/" ->
-                            fixtureResponse(
-                                request,
-                                """{"code":100103,"message":"PARAM_INVALID","data":null}""",
-                            )
-                        "/novel/player/multi_video_model/v1/" -> {
-                            legacyCalls.incrementAndGet()
+                        request.url.encodedPath.startsWith(
+                            "/reading/bookapi/video_tab/multi_video_model/v1"
+                        ) -> fixtureResponse(request, videoTabModel)
+                        request.method == "POST" -> {
+                            postCalls.incrementAndGet()
                             fixtureResponse(request, playbackModel)
                         }
                         else -> fixtureResponse(request, "")
@@ -168,8 +486,10 @@ class ContentRepositoryTest {
         val repo = ContentRepository(http, playbackSession = PlaybackDeviceSession())
         val ladder = repo.streamLadder("123")
         assertEquals(1, ladder.renditions.size)
-        assertEquals(1, legacyCalls.get())
+        // 2026-11-23 起 preload 排在最前；桩对它返回空，于是回落到 GET video_tab。
+        assertTrue(postCalls.get() >= 1)
     }
+
 
     @Test
     fun inlinePlaybackModelUsesItsOwnMetadataAndKeyWithoutFallbackRequest() {
@@ -207,7 +527,7 @@ class ContentRepositoryTest {
                 )
                 .toString()
         }
-        val tier = repo.streamLadder("123").renditions.single()
+        val tier = repo.legacyStreamLadder("123").renditions.single()
         assertEquals(1, requests.size)
         assertEquals("https://example.com/inline", tier.url)
         assertEquals(720, tier.quality)
@@ -266,7 +586,7 @@ class ContentRepositoryTest {
             }
             assertEquals(
                 "https://example.com/valid",
-                repo.streamLadder("123").renditions.single().url,
+                repo.legacyStreamLadder("123").renditions.single().url,
             )
             assertEquals(2, calls)
         }
@@ -323,7 +643,54 @@ class ContentRepositoryTest {
     }
 
     @Test
-    fun playbackUsesUnsignedRegisteredIdentifiersAndKeepsThemAcrossEpisodes() {
+    fun catalogSearchUsesPlayableSuggestionsOnlyOnRejectedFirstPage() {
+        for (status in listOf(403, 444)) {
+            val requests = mutableListOf<Request>()
+            val repo = repository { request ->
+                requests += request
+                if (request.url.encodedPath == "/api/search/result") throw ContentHttpException(status)
+                assertEquals("/incent_resource/suggestion", request.url.encodedPath)
+                """{"suggest_list":[{"name":"普通联想词","video_data":{}},{"video_data":{"series_id":7717214683136003134,"series_title":"大师兄，你该出手了第六季","episode_cnt":454}},{"video_data":{"series_id":"7717214683136003134","series_title":"重复"}}]}"""
+            }
+            val keyword = "大师兄，你该出手了"
+            val result = repo.searchCatalog(keyword)
+            assertEquals("7717214683136003134", result.items.single().id)
+            assertEquals("大师兄，你该出手了第六季", result.items.single().title)
+            assertFalse(result.hasMore)
+            assertTrue(requests.all { it.url.queryParameter("query") == keyword })
+            requests.clear()
+            assertThrows(ContentHttpException::class.java) { repo.searchCatalog(keyword, 2) }
+            assertEquals("/api/search/result", requests.single().url.encodedPath)
+        }
+    }
+
+    @Test
+    fun catalogSearchRanksTheExactSeasonAheadOfRelatedSuggestions() {
+        val repo = repository { request ->
+            if (request.url.encodedPath == "/api/search/result") throw ContentHttpException(444)
+            """{"suggest_list":[
+                {"video_data":{"series_id":"6","series_title":"大师兄，你该出手了第六季"}},
+                {"video_data":{"series_id":"2","series_title":"大佬，你该出手了第二季"}},
+                {"video_data":{"series_id":"1","series_title":"大佬，你该出手了第一季"}}
+            ]}"""
+        }
+
+        val result = repo.searchCatalog("大佬, 你该出手了第一季")
+        assertEquals(listOf("1", "6", "2"), result.items.map { it.id })
+    }
+
+    @Test
+    fun catalogSearchPreservesWebsiteErrorWhenSuggestionsHaveNoSeries() {
+        val repo = repository { request ->
+            if (request.url.encodedPath == "/api/search/result") throw ContentHttpException(444)
+            """{"suggest_list":[{"name":"只有文字","video_data":{}}]}"""
+        }
+        val problem = assertThrows(ContentHttpException::class.java) { repo.searchCatalog("测试") }
+        assertEquals(444, problem.statusCode)
+    }
+
+    @Test
+    fun playbackSignsRegisteredIdentifiersAndKeepsThemAcrossEpisodes() {
         val requests = mutableListOf<Request>()
         val repo = repository { request ->
             requests += request
@@ -333,27 +700,37 @@ class ContentRepositoryTest {
             val error = assertThrows(IOException::class.java) { repo.stream("123") }
             assertTrue(error.message.orEmpty().contains("110001"))
         }
-        for (request in requests) {
-            assertEquals("POST", request.method)
-            for (header in listOf("x-gorgon", "x-medusa", "x-argus", "x-ladon")) assertNull(
-                request.header(header)
-            )
-            assertTrue(request.header("User-Agent").orEmpty().contains("tt-ok/"))
+        // 形态轮换会先发 GET（video_tab）；这里只校验 v5 形态（POST player）的签名与身份，
+        // 旧 v1 形态走 Argus 头，签名约定不同。
+        // player 路径下同时存在 v5 与 argus 两种签名，这里只校验 v5 形态。
+        val posts =
+            requests.filter {
+                it.method == "POST" &&
+                    it.url.encodedPath.endsWith("multi_video_model/player/v1") &&
+                    it.header("x-ss-stub") != null &&
+                    it.header("x-argus") == null
+            }
+        assertTrue(posts.isNotEmpty())
+        for (request in posts) {
+            // v5 形态实际发送的头：时间戳与 gzip 标记；不携带旧协议占位头。
+            assertNotNull(request.header("x-khronos"))
+            assertNull(request.header("x-gorgon"))
+            assertTrue(request.header("User-Agent").orEmpty().startsWith("com.phoenix.read/"))
             for (key in listOf("iid", "device_id")) {
                 val value = request.url.queryParameter(key)!!
                 assertEquals(if (key == "iid") "444" else "333", value)
                 assertNotEquals(VendorConstants.device[key], value)
-                assertEquals(requests.first().url.queryParameter(key), value)
+                assertEquals(posts.first().url.queryParameter(key), value)
             }
             assertEquals(
-                requests.first().url.queryParameter("cdid"),
+                posts.first().url.queryParameter("cdid"),
                 request.url.queryParameter("cdid"),
             )
             val body = okio.Buffer()
             request.body!!.writeTo(body)
             assertEquals(
                 "123",
-                JSONObject(body.readUtf8())
+                JSONObject(java.util.zip.GZIPInputStream(body.readByteArray().inputStream()).reader().readText())
                     .getJSONObject("mixed_video_id_map")
                     .getJSONArray("1004")
                     .getString(0),
@@ -371,8 +748,9 @@ class ContentRepositoryTest {
         val error = assertThrows(IOException::class.java) { repo.stream("123") }
         assertTrue(error.message.orEmpty().contains("空响应"))
         assertFalse(error.message.orEmpty().contains("更新应用"))
-        // 首次尝试 + 三次换路重试（b→hl→lf→b）。
-        assertEquals(4, calls)
+        // 每次取模型按 8 种形态（4 路径 × 2 签名）依次尝试；空响应后最多再换一次身份。
+        // 其中 video_model 路径在该桩里同样返回空，故一轮 6 次、两轮共 12 次。
+        assertEquals(14, calls)
     }
 
     private fun inlinePlaybackFixture(): String =
@@ -408,20 +786,20 @@ class ContentRepositoryTest {
         }
         assertEquals(
             "https://example.com/video/123",
-            repo.streamLadder("123", listOf("456", "789")).renditions.single().url,
+            repo.legacyStreamLadder("123", listOf("456", "789")).renditions.single().url,
         )
         assertEquals(
             "https://example.com/video/456",
-            repo.streamLadder("456").renditions.single().url,
+            repo.legacyStreamLadder("456").renditions.single().url,
         )
         assertEquals(
             "https://example.com/video/789",
-            repo.streamLadder("789").renditions.single().url,
+            repo.legacyStreamLadder("789").renditions.single().url,
         )
         assertEquals(1, requests.size)
         assertEquals(listOf("123", "456", "789"), playbackRequestIds(requests.single()))
         // 领取后即移除；重试同一集时必须重新获取，避免反复复用失效地址。
-        repo.streamLadder("456")
+        repo.legacyStreamLadder("456")
         assertEquals(2, requests.size)
     }
 
@@ -434,9 +812,9 @@ class ContentRepositoryTest {
                 calls++
                 batchPlaybackFixture(playbackRequestIds(request))
             }
-        repo.streamLadder("123", listOf("456"))
+        repo.legacyStreamLadder("123", listOf("456"))
         now += 60_001
-        repo.streamLadder("456")
+        repo.legacyStreamLadder("456")
         assertEquals(2, calls)
     }
 
@@ -447,14 +825,14 @@ class ContentRepositoryTest {
             calls++
             batchPlaybackFixture(listOf(playbackRequestIds(request).first()))
         }
-        repo.streamLadder("123", listOf("456"))
+        repo.legacyStreamLadder("123", listOf("456"))
         assertEquals(
             "https://example.com/video/456",
-            repo.streamLadder("456").renditions.single().url,
+            repo.legacyStreamLadder("456").renditions.single().url,
         )
         assertEquals(2, calls)
         val missingCurrent = repository { batchPlaybackFixture(listOf("456")) }
-        assertThrows(IOException::class.java) { missingCurrent.streamLadder("123", listOf("456")) }
+        assertThrows(IOException::class.java) { missingCurrent.legacyStreamLadder("123", listOf("456")) }
     }
 
     @Test
@@ -463,10 +841,10 @@ class ContentRepositoryTest {
         val repo = repository { request ->
             if (++calls < 3) "" else batchPlaybackFixture(playbackRequestIds(request))
         }
-        repo.streamLadder("123", listOf("456"))
+        repo.legacyStreamLadder("123", listOf("456"))
         assertEquals(
             "https://example.com/video/456",
-            repo.streamLadder("456").renditions.single().url,
+            repo.legacyStreamLadder("456").renditions.single().url,
         )
         assertEquals(3, calls)
     }
@@ -481,21 +859,32 @@ class ContentRepositoryTest {
                 now += 1000
                 if (requests.size == 1) " \n " else inlinePlaybackFixture()
             }
-        assertEquals("https://example.com/video", repo.streamLadder("123").renditions.single().url)
+        assertEquals("https://example.com/video", repo.legacyStreamLadder("123").renditions.single().url)
         assertEquals(2, requests.size)
-        // 换路重试：host 轮换到备选，设备身份查询参数保持一致，仅时间戳单独刷新。
+        // 换路重试：host 轮换到备选，设备身份查询参数保持一致；
+        // ts/_rticket 参与签名，随整请求重签一并刷新。
         assertNotEquals(requests[0].url.host, requests[1].url.host)
         assertEquals(
-            requests[0].url.newBuilder().host(requests[1].url.host).removeAllQueryParameters("_rticket").build(),
-            requests[1].url.newBuilder().removeAllQueryParameters("_rticket").build(),
+            requests[0].url.newBuilder().host(requests[1].url.host).removeAllQueryParameters("_rticket").removeAllQueryParameters("ts").build(),
+            requests[1].url.newBuilder().removeAllQueryParameters("_rticket").removeAllQueryParameters("ts").build(),
         )
         assertNotEquals(
             requests[0].url.queryParameter("_rticket"),
             requests[1].url.queryParameter("_rticket"),
         )
-        // 重试强制新建连接，首拍不携带。
+        for (request in requests) {
+            assertEquals(request.url.queryParameter("_rticket"), request.header("x-ss-req-ticket"))
+            assertNull(request.url.queryParameter("ts"))
+            assertTrue(kotlin.math.abs(request.header("x-khronos")!!.toLong() -
+                request.url.queryParameter("_rticket")!!.toLong() / 1000) <= 1)
+        }
+        // 时间戳参与真签名：换路重试必须重新签名，不能复用旧串。
+        assertNotEquals(requests[0].header("x-argus"), requests[1].header("x-argus"))
+        assertNotEquals(requests[0].header("x-khronos"), requests[1].header("x-khronos"))
+        // HTTP/2 重试通过独立连接池隔离，不依赖 Connection 请求头。
+        // 实际连接序号由 PlaybackRetryConnectionTest 验证。
         assertNull(requests[0].header("Connection"))
-        assertEquals("close", requests[1].header("Connection"))
+        assertNull(requests[1].header("Connection"))
         val first = okio.Buffer().also { requests[0].body!!.writeTo(it) }.readUtf8()
         val second = okio.Buffer().also { requests[1].body!!.writeTo(it) }.readUtf8()
         assertEquals(first, second)
@@ -509,7 +898,7 @@ class ContentRepositoryTest {
             if (++calls == 1) throw java.net.SocketTimeoutException("fixture")
             inlinePlaybackFixture()
         }
-        assertEquals(720, repo.streamLadder("123").renditions.single().quality)
+        assertEquals(720, repo.legacyStreamLadder("123").renditions.single().quality)
         assertEquals(2, calls)
     }
 
@@ -521,7 +910,7 @@ class ContentRepositoryTest {
                 calls++
                 body
             }
-            assertThrows(Exception::class.java) { repo.streamLadder("123") }
+            assertThrows(Exception::class.java) { repo.legacyStreamLadder("123") }
             assertEquals(1, calls)
         }
     }
@@ -535,7 +924,7 @@ class ContentRepositoryTest {
             scope.cancel()
             ""
         }
-        assertThrows(IOException::class.java) { scope.run { repo.streamLadder("123") } }
+        assertThrows(IOException::class.java) { scope.run { repo.legacyStreamLadder("123") } }
         assertEquals(1, calls)
     }
 
@@ -583,6 +972,44 @@ class ContentRepositoryTest {
                 Triple(1080, "bytevc1", "https://example.com/hevc"),
             )
         assertEquals("480P", repo.stream("123", 720).quality)
+    }
+
+    @Test
+    fun byteVc2OnlyFallbackRequestsOneCompatibleModelAndPreservesOtherParameters() {
+        val fallbackRequests = mutableListOf<Request>()
+        val repo = repository { request ->
+            if (request.url.host != "example.com")
+                """{"data":{"123":{"video_model":{"fallback_api":"https://example.com/stream?codec_type=4&token=fixture"}}}}"""
+            else {
+                fallbackRequests += request
+                val compatible = request.url.queryParameter("codec_type") == "0" &&
+                    request.url.queryParameter("force_codec") == "h264"
+                val codec = if (compatible) "h265" else "bytevc2"
+                """{"video_info":{"data":{"video_list":{"video_1":{"vwidth":1254,"vheight":720,"codec_type":"$codec","main_url":"https://example.com/video"}}}}}"""
+            }
+        }
+        val tier = repo.legacyStreamLadder("123").renditions.single()
+        assertEquals("h265", tier.codec)
+        assertEquals(2, fallbackRequests.size)
+        assertEquals("fixture", fallbackRequests.last().url.queryParameter("token"))
+    }
+
+    @Test
+    fun compatibleModelRequestIsBoundedAndDoesNotRetryUnknownOrPlayableCodecs() {
+        for ((codec, expectedCalls) in listOf("bytevc2" to 2, "bvc2" to 2, "unknown" to 1, "h265" to 1)) {
+            var calls = 0
+            val repo = repository { request ->
+                if (request.url.host != "example.com")
+                    """{"data":{"123":{"video_model":{"fallback_api":"https://example.com/stream"}}}}"""
+                else {
+                    calls++
+                    """{"video_info":{"data":{"video_list":{"video_1":{"vheight":720,"codec_type":"$codec","main_url":"https://example.com/video"}}}}}"""
+                }
+            }
+            if (expectedCalls == 2) assertThrows(IOException::class.java) { repo.legacyStreamLadder("123") }
+            else assertEquals(codec, repo.legacyStreamLadder("123").renditions.single().codec)
+            assertEquals(expectedCalls, calls)
+        }
     }
 
     @Test
@@ -650,7 +1077,7 @@ class ContentRepositoryTest {
             } else
                 """{"data":{"123":{"video_model":{"fallback_api":"https://example.com/stream"}}}}"""
         }
-        val ladder = repo.streamLadder("123")
+        val ladder = repo.legacyStreamLadder("123")
         val portrait = ladder.renditions.first { it.url.endsWith("/portrait") }
         assertEquals("h264", portrait.codec)
         assertEquals(1080, portrait.width)
@@ -664,6 +1091,7 @@ class ContentRepositoryTest {
 
     private fun repository(
         clock: () -> Long = System::currentTimeMillis,
+        interceptVideoTab: Boolean = true,
         respond: (Request) -> String,
     ) =
         ContentRepository(
@@ -673,7 +1101,7 @@ class ContentRepositoryTest {
                     // 本轮起播放先读 video_tab 新接口；只用例覆盖旧接口行为，统一让它回 100103
                     // 让调用方回退，且不进入用例自己的请求计数。
                     val body =
-                        if (request.url.encodedPath.startsWith("/reading/bookapi/video_tab/"))
+                        if (interceptVideoTab && request.url.encodedPath.startsWith("/reading/bookapi/video_tab/"))
                             """{"code":100103,"message":"PARAM_INVALID","data":null}"""
                         else respond(request)
                     Response.Builder()

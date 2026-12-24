@@ -81,12 +81,14 @@ class DramaFeedState {
         restoreSource()
     }
 
-    fun refresh(resetRecommendations: Boolean = false) {
+    fun refresh(resetRecommendations: Boolean = false, restartCurrentSource: Boolean = false) {
         if (resetRecommendations) {
             sourceCursors.clear()
             sourcePages.clear()
-        } else sourcePages.remove(sourceKey())
-        recommendationCursor = sourceCursors[sourceKey()]?.nextBatch() ?: RecommendationCursor()
+        } else {
+            sourcePages.remove(sourceKey())
+        }
+        recommendationCursor = sourceCursors[sourceKey()]?.nextBatch(restartSession = restartCurrentSource) ?: RecommendationCursor()
         sourceCursors[sourceKey()] = recommendationCursor
         items = emptyList()
         index = 0

@@ -43,6 +43,11 @@ internal interface FeedBackend : Closeable {
     fun recommendations(page: Int, cursor: RecommendationCursor): CatalogPage =
         catalog(DramaCategory.COMIC, page)
 
+    /** 仅供无新推荐后的主动恢复；category=null 表示推荐来源。 */
+    fun resetRecommendations(category: DramaCategory? = null) = Unit
+
+    fun flushDisplayed() = Unit
+
     fun detail(series: Series): Detail
 
     fun prepare(detail: Detail): TrialClip
@@ -52,6 +57,13 @@ internal interface FeedBackend : Closeable {
     fun trial(series: Series): TrialClip = prepare(detail(series))
 
     fun preload(series: Series): TrialClip = prefetch(detail(series))
+
+    /** 首页展示过一部作品时通知后端，供下次冷启动跳过重复内容。 */
+    fun noteDisplayed(
+        series: Series,
+        cursor: RecommendationCursor,
+        category: DramaCategory? = null,
+    ) = Unit
 }
 
 internal class PublicFeedBackend(
@@ -65,7 +77,7 @@ internal class PublicFeedBackend(
             .build(),
     account: AccountCredentials? = null,
     private val startupCache: FeedStartupCache? = null,
-    playbackSession: PlaybackDeviceSession = PlaybackDeviceSession.shared,
+    private val playbackSession: PlaybackDeviceSession = PlaybackDeviceSession.shared,
 ) : FeedBackend {
     companion object {
         // Reuse idle public TLS connections across homepage visits. Dispatchers remain per backend,
@@ -111,26 +123,50 @@ internal class PublicFeedBackend(
         cursor: RecommendationCursor,
         fetch: () -> CatalogPage,
     ): CatalogPage {
-        if (page == 1)
-            startupCache?.load(cacheIdentity, source)?.let { cached ->
-                if (cursor.restoreStarter(cached)) {
-                    synchronized(trialHints) { startupPages[source] = cached }
-                    android.util.Log.i("HongguoTV", "Home starter-cache hit")
-                    return rememberHints(cached)
+        if (page == 1) {
+            // 冷启动先接上次的分页游标：服务端在没有 session_id 时永远返回同一批冷启动内容，
+            // 只有把会话和 offset 带过去才能「下次进来接着刷」。
+            if (!cursor.hasProgress) {
+                startupCache?.loadCursor(cacheIdentity, source)?.let { saved ->
+                    val ok = cursor.restore(saved)
+                    android.util.Log.i("HongguoTV", "Home cursor-restore ok=$ok snapshotChars=${saved.length}")
                 }
             }
+            val resumed = cursor.hasProgress
+            android.util.Log.i("HongguoTV", "Home cursor resumed=$resumed")
+            if (!resumed)
+                startupCache?.load(cacheIdentity, source)?.let { cached ->
+                    if (cursor.restoreStarter(cached)) {
+                        synchronized(trialHints) { startupPages[source] = cached }
+                        android.util.Log.i("HongguoTV", "Home starter-cache hit")
+                        return rememberHints(cached)
+                    }
+                }
+        }
         val result = rememberHints(fetch())
         if (page == 1) {
             synchronized(trialHints) { startupPages[source] = result }
             startupCache?.save(cacheIdentity, source, result)
         }
+        startupCache?.saveCursor(cacheIdentity, source, cursor.snapshot())
         return result
+    }
+
+    override fun flushDisplayed() {
+        startupCache?.flushDisplayed()
+    }
+
+    override fun resetRecommendations(category: DramaCategory?) {
+        if (closed.get()) return
+        val source = category?.route ?: "recommend"
+        synchronized(trialHints) { startupPages.remove(source) }
+        startupCache?.clearSource(cacheIdentity, source)
     }
 
     override fun recommendations(page: Int, cursor: RecommendationCursor) =
         timed("recommendations") {
             page("recommend", page, cursor) {
-                RecommendationFeed(http, recommendationAccount, cursor).page(page)
+                RecommendationFeed(http, recommendationAccount, cursor, playbackSession = playbackSession).page(page)
             }
         }
 
@@ -148,9 +184,20 @@ internal class PublicFeedBackend(
     override fun catalog(category: DramaCategory, page: Int) =
         repository.discover(category, page = page)
 
-    override fun detail(series: Series) = timed("detail") { repository.detail(series.id) }
+    override fun noteDisplayed(
+        series: Series,
+        cursor: RecommendationCursor,
+        category: DramaCategory?,
+    ) {
+        if (closed.get()) return
+        cursor.markSeen(series.id)
+        // 浏览记录立即更新内存，磁盘写入由进程级缓存处理，不随页面关闭取消。
+        startupCache?.stageDisplayed(cacheIdentity, category?.route ?: "recommend", cursor.snapshot())
+    }
 
-    private fun open(id: String): OpenedStream =
+    override fun detail(series: Series) = timed("detail") { repository.detail(series) }
+
+    private fun open(id: String, speculative: Boolean = false): OpenedStream =
         openStream(
             http,
             repository,
@@ -158,6 +205,7 @@ internal class PublicFeedBackend(
             quality,
             CodecCapabilities::supports,
             initialBytes = 32 * 1024,
+            speculative = speculative,
         ) {
             it == null || CodecCapabilities.supports(it)
         } ?: throw java.io.IOException("该作品暂时没有可试播的剧集")
@@ -171,13 +219,13 @@ internal class PublicFeedBackend(
 
     // 第一集优先；bytevc2 锁定集（该集无电视可解码档）后移，最多探到第三集并回报实际序号。
     // 全部不可解时给确定性文案，不再报「暂时没有可试播的剧集」。
-    private fun openTrialEpisode(series: Series, hint: TrialHint): OpenedTrial {
+    private fun openTrialEpisode(series: Series, hint: TrialHint, speculative: Boolean): OpenedTrial {
         try {
-            return OpenedTrial(timed("play-address") { open(hint.episodeId) }, hint.episodeId, 1)
+            return OpenedTrial(timed("play-address") { open(hint.episodeId, speculative) }, hint.episodeId, 1)
         } catch (problem: NoPlayableQualityException) {
             val full = detail(series)
             val found =
-                firstPlayableEpisode(full.episodes, 1, ::open)
+                firstPlayableEpisode(full.episodes, 1) { open(it, speculative) }
                     ?: throw java.io.IOException("该剧暂无电视可解码的清晰度")
             return OpenedTrial(found.first, full.episodes[found.second], found.second + 1)
         }
@@ -186,7 +234,7 @@ internal class PublicFeedBackend(
     override fun prepare(detail: Detail): TrialClip {
         if (detail.episodes.isEmpty()) throw java.io.IOException("该作品暂时没有可试播的剧集")
         val found =
-            firstPlayableEpisode(detail.episodes, 0, ::open)
+            firstPlayableEpisode(detail.episodes, 0) { open(it) }
                 ?: throw java.io.IOException("该剧暂无电视可解码的清晰度")
         return TrialClip(
             detail,
@@ -196,7 +244,9 @@ internal class PublicFeedBackend(
         )
     }
 
-    override fun trial(series: Series): TrialClip {
+    override fun trial(series: Series): TrialClip = trial(series, speculative = false)
+
+    private fun trial(series: Series, speculative: Boolean): TrialClip {
         val hint =
             synchronized(trialHints) { trialHints[series.id] }
                 ?: run {
@@ -223,7 +273,7 @@ internal class PublicFeedBackend(
                     }
                     verified
                 }
-        val openedTrial = openTrialEpisode(series, hint)
+        val openedTrial = openTrialEpisode(series, hint, speculative)
         return TrialClip(
             Detail(series, listOf(openedTrial.episodeId)),
             openedTrial.opened.video,
@@ -233,12 +283,12 @@ internal class PublicFeedBackend(
         )
     }
 
-    // Publish the prepared header immediately. Media3 preloads samples according to duration;
-    // a foreground switch must not wait for an additional fixed 1 MiB speculative download.
-    override fun preload(series: Series): TrialClip = trial(series)
+    // 后台只轻量准备一次，不消耗前台恢复额度；成功后立即交付视频索引。
+    override fun preload(series: Series): TrialClip = trial(series, speculative = true)
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        flushDisplayed()
         // Idle TLS socket closure may write close_notify. Never do it on Android's UI thread.
         Thread(
                 {
@@ -260,6 +310,7 @@ internal enum class TrialStatus {
 }
 
 internal interface TrialPlayback {
+    val decoderMode: DecoderMode get() = DecoderMode.AUTO
     val view: View
     var status: ((TrialStatus) -> Unit)?
 
@@ -313,6 +364,7 @@ internal fun shouldSelfHealTrial(
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class Media3TrialPlayback(context: Context) : TrialPlayback {
+    override val decoderMode = DecoderMode.read(context.getSharedPreferences("native-playback-v1", 0))
     private var currentIndex = 0
     private var preloading = false
     private val preloadBuilder =
@@ -333,7 +385,7 @@ internal class Media3TrialPlayback(context: Context) : TrialPlayback {
                         }
                 },
             )
-            .setRenderersFactory(DefaultRenderersFactory(context).setEnableDecoderFallback(true))
+            .setRenderersFactory(playbackRenderersFactory(context, decoderMode))
             .setLoadControl(
                 DefaultLoadControl.Builder()
                     .setBufferDurationsMs(2500, 10000, 500, 1000)

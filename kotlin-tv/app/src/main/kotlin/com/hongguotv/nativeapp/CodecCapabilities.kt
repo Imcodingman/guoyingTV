@@ -3,8 +3,10 @@ package com.hongguotv.nativeapp
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import com.hongguotv.core.Rendition
 import com.hongguotv.core.VideoTracks
 
@@ -15,17 +17,28 @@ import com.hongguotv.core.VideoTracks
  * (persisted across restarts) override the static probe.
  */
 object CodecCapabilities {
-    private val lessons = DecoderLessons()
+    private val lessons = DecoderMode.entries.associateWith { DecoderLessons() }
     private var prefs: SharedPreferences? = null
+    private var playbackPrefs: SharedPreferences? = null
+    private val hardwareByMime = HashMap<String, Boolean>()
     private val verdicts = HashMap<String, Boolean>()
-    @Volatile private var logged = false
+    private val logged = java.util.concurrent.atomic.AtomicBoolean()
 
+    @Synchronized
     fun init(context: Context) {
         if (prefs != null) return
         val store = context.getSharedPreferences("native-decoder-lessons-v1", Context.MODE_PRIVATE)
         prefs = store
-        lessons.restore(store.getStringSet("failures", emptySet()) ?: emptySet())
+        playbackPrefs = context.getSharedPreferences("native-playback-v1", Context.MODE_PRIVATE)
+        // 旧记录没有模式信息，无法判断应归属哪个解码器选择策略。
+        lessons.forEach { (mode, records) ->
+            records.restore(store.getStringSet(lessonKey(mode), emptySet()).orEmpty())
+        }
     }
+
+    private fun lessonKey(mode: DecoderMode) = "failures-${mode.name}"
+
+    private fun requestedMode() = playbackPrefs?.let(DecoderMode::read) ?: DecoderMode.AUTO
 
     fun mime(codec: String): String? =
         when (codec.lowercase()) {
@@ -41,10 +54,32 @@ object CodecCapabilities {
             else -> null
         }
 
-    fun supports(codec: String, width: Int?, height: Int?): Boolean {
-        if (lessons.fails(codec, width, height)) return false
+    fun supports(
+        codec: String,
+        width: Int?,
+        height: Int?,
+        respectHardwareMode: Boolean = true,
+    ): Boolean = supports(codec, width, height, respectHardwareMode, requestedMode())
+
+    private fun supports(
+        codec: String,
+        width: Int?,
+        height: Int?,
+        respectHardwareMode: Boolean,
+        mode: DecoderMode,
+    ): Boolean {
+        if (synchronized(this) { lessons.getValue(mode).fails(codec, width, height) }) return false
+        // bytevc2（VVC 变体）没有系统解码器，不能按"未知编码视为支持"处理，
+        // 否则它会占住候选列表，导致宽松回退拿不到真正可播的 HEVC 档。
+        if (codec.lowercase() in setOf("bytevc2", "bvc2")) return false
         val type = mime(codec) ?: return true
+        // 强制硬解时跳过本机没有硬件解码器的编码（例如只有软解的 HEVC），让选档回落到 AVC。
+        // 放宽模式用于「硬解把全部档位排除后」的回退，避免用户什么也看不了。
+        if (respectHardwareMode && DecoderMode.shouldSkipForHardware(mode, hasHardwareDecoder(type))) return false
         if (width == null || height == null || width <= 0 || height <= 0) return true
+        if (type == MediaFormat.MIMETYPE_VIDEO_HEVC && mode != DecoderMode.SOFTWARE &&
+            gokeHevcQuirk?.supports(width, height) == true
+        ) return true
         val key = "$type $width $height"
         synchronized(verdicts) {
             verdicts[key]?.let {
@@ -69,36 +104,93 @@ object CodecCapabilities {
         return verdict
     }
 
+    /** 该 MIME 是否存在硬件解码器；探测失败按「有」处理，避免误杀可播档位。 */
+    fun hasHardwareDecoder(type: String): Boolean =
+        synchronized(hardwareByMime) {
+            hardwareByMime.getOrPut(type) {
+                runCatching {
+                        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                            !info.isEncoder &&
+                                !info.isSoftwareDecoder() &&
+                                runCatching { info.getCapabilitiesForType(type) }.isSuccess
+                        }
+                    }
+                    .getOrDefault(true)
+            }
+        }
+
+    internal val gokeHevcQuirk: GokeHevcQuirk? by lazy {
+        if (Build.VERSION.SDK_INT != Build.VERSION_CODES.P) return@lazy null
+        runCatching {
+                val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                fun videoCapabilities(name: String, type: String) =
+                    codecs.firstOrNull { !it.isEncoder && !it.isSoftwareDecoder() && it.name == name }
+                        ?.getCapabilitiesForType(type)
+                        ?.videoCapabilities
+
+                val hevc = videoCapabilities(GokeHevcQuirk.HEVC_DECODER, MediaFormat.MIMETYPE_VIDEO_HEVC)
+                    ?: return@runCatching null
+                val avc = videoCapabilities(GokeHevcQuirk.AVC_DECODER, MediaFormat.MIMETYPE_VIDEO_AVC)
+                    ?: return@runCatching null
+                GokeHevcQuirk.fromReportedSizes(
+                    Build.VERSION.SDK_INT,
+                    hevc.supportedWidths.upper,
+                    hevc.supportedHeights.upper,
+                    avc.supportedWidths.upper,
+                    avc.supportedHeights.upper,
+                )
+            }
+            .getOrNull()
+    }
+
+    private fun MediaCodecInfo.isSoftwareDecoder(): Boolean =
+        if (Build.VERSION.SDK_INT >= 29) isSoftwareOnly
+        else {
+            val lower = name.lowercase()
+            lower.startsWith("c2.android.") ||
+                lower.startsWith("omx.google.") ||
+                lower.contains(".sw.") ||
+                lower.contains("software")
+        }
+
     fun supports(rendition: Rendition) =
         supports(rendition.codec, rendition.width, rendition.height)
 
-    fun supports(track: VideoTracks.Track) = supports(track.fourcc, track.width, track.height)
+    fun supports(track: VideoTracks.Track, respectHardwareMode: Boolean = true) =
+        supports(track.fourcc, track.width, track.height, respectHardwareMode)
 
     /**
      * Records a runtime decode failure; true when the static probe had claimed support
      * (over-reporting).
      */
-    fun learnFailure(codec: String, width: Int?, height: Int?): Boolean {
-        val overReported = supports(codec, width, height)
-        val key = lessons.remember(codec, width, height) ?: return false
-        prefs?.edit()?.putStringSet("failures", lessons.keys())?.apply()
+    @Synchronized
+    fun learnFailure(codec: String, width: Int?, height: Int?, mode: DecoderMode): Boolean {
+        val overReported = supports(codec, width, height, respectHardwareMode = true, mode = mode)
+        val records = lessons.getValue(mode)
+        val key = records.remember(codec, width, height) ?: return false
+        prefs?.edit()?.putStringSet(lessonKey(mode), records.keys())?.apply()
         android.util.Log.w(
             "HongguoTV",
-            "Learned decoder failure $key (static probe claimed support: $overReported)",
+            "Learned decoder failure ${mode.name}/$key (static probe claimed support: $overReported)",
         )
         return overReported
     }
 
+    @Synchronized
     fun resetLearned() {
-        lessons.reset()
-        prefs?.edit()?.putStringSet("failures", lessons.keys())?.apply()
+        val edit = prefs?.edit()?.remove("failures")
+        lessons.forEach { (mode, records) ->
+            records.reset()
+            edit?.remove(lessonKey(mode))
+        }
+        edit?.apply()
     }
 
-    fun learnedCount() = lessons.size()
+    @Synchronized
+    fun learnedCount() = lessons.values.sumOf { it.size() }
 
     fun logDeviceCapabilities() {
-        if (logged) return
-        logged = true
+        if (!logged.compareAndSet(false, true)) return
         val lines =
             runCatching {
                     MediaCodecList(MediaCodecList.REGULAR_CODECS)

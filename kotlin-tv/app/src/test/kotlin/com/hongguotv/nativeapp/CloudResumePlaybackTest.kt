@@ -5,7 +5,6 @@ import android.view.ViewGroup
 import android.widget.TextView
 import com.hongguotv.core.*
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import okhttp3.*
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -82,7 +81,65 @@ class CloudResumePlaybackTest {
         }
     }
 
-    private fun open(activity: MainActivity, resume: Boolean, remote: CloudProgress? = null) {
+    private fun seasonEnd(prefetch: Boolean, enabled: Boolean = true, cancel: Boolean = false, ready: Boolean = false) =
+        fixture { activity, library, _ ->
+            val current = Detail(Series("7691938290202577944", "公路求生榜一第一季"), List(132) { (101 + it).toString() })
+            val second = "7700477891418524696"
+            library.autoNext = true
+            library.seasonAutoplay = enabled
+            set(activity, "screen", "player")
+            set(activity, "detail", current)
+            set(activity, "episodeIndex", 131)
+            set(activity, "playbackText", TextView(activity))
+            val queries = java.util.concurrent.atomic.AtomicInteger()
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                val body = when {
+                    request.url.encodedPath.contains("/plan/") -> {
+                        queries.incrementAndGet()
+                        """{"code":0,"data":[{"show_type":547,"video_data":[{"series_id":"$second","title":"公路求生榜一第二季","content_type":1004,"episode_cnt":172,"season_index":2}]}]}"""
+                    }
+                    request.url.encodedPath == "/detail" ->
+                        """<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":{"series_id":"$second","series_name":"公路求生榜一第二季","vid_list":["301","302"]}}}};</script>"""
+                    else -> """{"Code":110001}"""
+                }
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200)
+                    .message("fixture").body(body.toResponseBody()).build()
+            }.build()
+            set(activity, "repository", ContentRepository(http, playbackSession = testPlaybackDeviceSession()))
+            fun invoke(name: String) = MainActivity::class.java.getDeclaredMethod(name, Detail::class.java)
+                .apply { isAccessible = true }.invoke(activity, current)
+            val page = get(activity, "pageWork") as PageWork
+            if (prefetch) invoke("offerNextSeason")
+            if (ready) {
+                checkNotNull(page.workJob).get(5, TimeUnit.SECONDS)
+                ShadowLooper.idleMainLooper()
+                val banner = get(activity, "seasonBanner") as TextView
+                assertTrue(banner.text.contains("本季结束后播放《公路求生榜一第二季》"))
+                assertEquals(View.VISIBLE, banner.visibility)
+            }
+            invoke("finishSeason")
+            if (cancel) MainActivity::class.java.getDeclaredMethod("cancelNextSeason")
+                .apply { isAccessible = true }.invoke(activity)
+            repeat(if (ready) 1 else 2) {
+                page.workJob?.get(5, TimeUnit.SECONDS)
+                ShadowLooper.idleMainLooper()
+            }
+            if (enabled && !cancel) {
+                assertEquals(second, (get(activity, "detail") as Detail).series.id)
+                assertPlayback(activity, 0, 0L)
+                assertEquals(true, get(activity, "requestedAutoplay"))
+            } else assertEquals(current, get(activity, "detail"))
+            assertEquals(if (enabled) 1 else 0, queries.get())
+        }
+
+    @Test fun preparedSeasonShowsBannerThenPlaysFromStart() = seasonEnd(true, ready = true)
+    @Test fun endBeforeFirstTickLoadsSeasonTwo() = seasonEnd(false)
+    @Test fun endWhileLookupPendingContinuesOnce() = seasonEnd(true)
+    @Test fun cancelledLookupCannotStartSeasonTwo() = seasonEnd(true, cancel = true)
+    @Test fun disabledSeasonAutoplayMakesNoRequest() = seasonEnd(false, enabled = false)
+
+    private fun open(activity: MainActivity, resume: Boolean, remote: CloudProgress? = null, resumeLatest: Boolean = false) {
         MainActivity::class
             .java
             .getDeclaredMethod(
@@ -92,10 +149,11 @@ class CloudResumePlaybackTest {
                 Boolean::class.javaPrimitiveType,
                 CloudProgress::class.java,
                 Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
             )
             .apply { isAccessible = true }
-            .invoke(activity, series, resume, true, remote, false)
-        (get(activity, "workJob") as? Future<*>)?.get(5, TimeUnit.SECONDS)
+            .invoke(activity, series, resume, true, remote, false, resumeLatest)
+        (get(activity, "pageWork") as PageWork).workJob?.get(5, TimeUnit.SECONDS)
         ShadowLooper.idleMainLooper()
     }
 
@@ -106,12 +164,84 @@ class CloudResumePlaybackTest {
     }
 
     @Test
+    fun searchRestoresDraftAndSelectedResultAfterReturningFromDetails() =
+        fixture { activity, _, _ ->
+            set(activity, "tab", 1)
+            set(activity, "query", "原搜索")
+            set(activity, "catalog", listOf(Series("72", "第一项"), series))
+            showCatalog(activity)
+            val input = get(activity, "searchInput") as android.widget.EditText
+            input.setText("还没提交的关键词")
+            val grid = (get(activity, "continuousCatalog") as ContinuousCatalogView).grid
+            grid.setSelection(1)
+            grid.performItemClick(View(activity), 1, grid.adapter.getItemId(1))
+            (get(activity, "pageWork") as PageWork).workJob?.get(5, TimeUnit.SECONDS)
+            ShadowLooper.idleMainLooper()
+            assertEquals("detail", get(activity, "screen"))
+
+            activity.onBackPressed()
+            layout(activity)
+            val restored = (get(activity, "continuousCatalog") as ContinuousCatalogView).grid
+            assertEquals("原搜索", get(activity, "query"))
+            assertEquals("还没提交的关键词", (get(activity, "searchInput") as android.widget.EditText).text.toString())
+            assertEquals(series.id, (restored.selectedItem as Series).id)
+            assertTrue(restored.hasFocus())
+        }
+
+    @Test
+    fun favoritesRestoreTheSelectedCardAfterReturningFromDetails() =
+        fixture { activity, library, _ ->
+            library.toggle(series)
+            library.toggle(Series("72", "另一部收藏"))
+            set(activity, "tab", 3)
+            showCatalog(activity)
+            fun card() = (get(activity, "catalogCards") as Map<*, *>)[series.id] as View
+            assertTrue(card().requestFocus())
+            assertTrue(card().performClick())
+            (get(activity, "pageWork") as PageWork).workJob?.get(5, TimeUnit.SECONDS)
+            ShadowLooper.idleMainLooper()
+            assertEquals("detail", get(activity, "screen"))
+
+            activity.onBackPressed()
+            layout(activity)
+            assertTrue(card().hasFocus())
+        }
+
+    private fun showCatalog(activity: MainActivity) {
+        MainActivity::class.java.getDeclaredMethod(
+            "showCatalog",
+            Boolean::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType,
+        ).apply { isAccessible = true }.invoke(activity, false, false, false)
+        layout(activity)
+    }
+
+    private fun layout(activity: MainActivity) {
+        val root = activity.window.decorView
+        root.measure(
+            View.MeasureSpec.makeMeasureSpec(960, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(540, View.MeasureSpec.EXACTLY),
+        )
+        root.layout(0, 0, 960, 540)
+        ShadowLooper.idleMainLooper()
+    }
+
+    @Test
     fun cloudHistoryUsesItsEpisodeNumberAndPositionEvenWhenIdsDiffer() =
         fixture { activity, library, _ ->
             library.save(WatchProgress(series, "102", 1, 12000, 90000, false, 3000))
             open(activity, true, cloud)
             assertPlayback(activity, 2, 45000)
             assertEquals("102", library.progress(series.id)!!.episodeId)
+        }
+
+    @Test
+    fun homepageDirectPlayResumesTheNewestRecordWithoutOpeningDetails() =
+        fixture { activity, library, _ ->
+            library.save(WatchProgress(series, "102", 1, 12000, 90000, false, 1000))
+            open(activity, true, resumeLatest = true)
+            assertPlayback(activity, 2, 45000)
         }
 
     @Test

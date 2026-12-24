@@ -2,6 +2,7 @@ package com.hongguotv.nativeapp
 
 import android.app.Activity
 import com.hongguotv.core.*
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,6 +23,81 @@ class AccountHistoryTest {
             .getDeclaredField(name)
             .apply { isAccessible = true }
             .set(account, value)
+    }
+
+    @Test
+    fun validatedProfileUnblocksHomeBeforeHistoryAndLogoutDiscardsLateRows() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val account = AccountController(controller.get()) {}
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        fun drain(name: String) {
+            val worker = AccountController::class.java.getDeclaredField(name).apply { isAccessible = true }
+                .get(account) as java.util.concurrent.ExecutorService
+            worker.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        }
+        try {
+            drain("worker")
+            val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                val response = if (chain.request().url.encodedPath.contains("user/info")) {
+                    """{"code":0,"data":{"biz_user_id":"1","user_name":"测试"}}"""
+                } else {
+                    entered.countDown()
+                    check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    """{"code":0,"video_data":[]}"""
+                }
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(response.toResponseBody()).build()
+            }.build()
+            field(account, "client", CloudAccountClient(http))
+            field(account, "credentials", AccountCredentials("test-only"))
+            account.refreshHistory()
+            assertTrue(account.recommendationLoading)
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertFalse(account.recommendationLoading)
+            assertTrue(account.historyLoading)
+            assertNotNull(account.recommendationCredentials())
+            AccountController::class.java.getDeclaredMethod("logout").apply { isAccessible = true }.invoke(account)
+            release.countDown()
+            drain("historyWorker")
+            assertFalse(account.signedIn)
+            assertFalse(account.historyLoading)
+            assertFalse(account.historyReady)
+        } finally {
+            release.countDown()
+            account.destroy()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun cancellingPendingQrLeavesAccountMenuUsable() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val account = AccountController(controller.get()) {}
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val worker = AccountController::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(account) as java.util.concurrent.ExecutorService
+        try {
+            worker.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            worker.submit { gate.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+            AccountController::class.java.getDeclaredMethod("qrLogin").apply { isAccessible = true }.invoke(account)
+            assertTrue(account.showing)
+            org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().cancel()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            gate.countDown()
+            worker.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertFalse(account.showing)
+            account.show()
+            assertTrue(account.showing)
+        } finally {
+            gate.countDown()
+            account.destroy()
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test
@@ -88,6 +164,42 @@ class AccountHistoryTest {
             assertFalse(texts(root).contains("云端独有记录"))
         } finally {
             controller.destroy()
+        }
+    }
+
+    @Test
+    fun failedHistoryRefreshKeepsPreviouslyLoadedRowsAndReportsItsStage() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val account = AccountController(controller.get()) {}
+        fun drain() {
+            val worker = AccountController::class.java.getDeclaredField("worker").apply { isAccessible = true }
+                .get(account) as java.util.concurrent.ExecutorService
+            worker.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            val historyWorker = AccountController::class.java.getDeclaredField("historyWorker").apply { isAccessible = true }
+                .get(account) as java.util.concurrent.ExecutorService
+            historyWorker.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        }
+        try {
+            drain()
+            val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK").body("".toResponseBody()).build()
+            }.build()
+            field(account, "client", CloudAccountClient(http))
+            field(account, "credentials", AccountCredentials("test-only"))
+            field(account, "profile", CloudProfile("a", "账号 A"))
+            val rows = listOf(CloudProgress(Series("123", "已读取的记录"), "456", 2, 12000, 90000, 1000))
+            field(account, "history", rows)
+            field(account, "historyLoaded", true)
+            account.refreshHistory()
+            drain()
+            assertEquals(rows, account.historyRows())
+            assertTrue(account.historyReady)
+            assertTrue(account.historyStatus.contains("账号资料接口返回空响应"))
+        } finally {
+            account.destroy()
+            controller.pause().stop().destroy()
         }
     }
 

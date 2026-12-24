@@ -22,17 +22,44 @@ data class AppUpdate(
     val size: Long,
     val sha256: String,
     val notes: String,
+    /** 该清单来源平台的 releases 根地址；GitCode 限流时会换成 GitHub。 */
+    val releasesBase: String = RELEASES,
 ) {
     fun newerThan(installed: Long, sdk: Int) = versionCode > installed && minSdk <= sdk
 
     val downloadUrl
-        get() = "$RELEASES/download/$tag/$fileName"
+        get() = "$releasesBase/download/$tag/$fileName"
 
     companion object {
         const val REPOSITORY = "tsukiyo-zero/hongguoTV"
         const val RELEASES = "https://gitcode.com/$REPOSITORY/releases"
         const val LATEST_API =
             "https://api.gitcode.com/api/v5/repos/$REPOSITORY/releases/latest?type=latest"
+
+        /** GitCode 的 API 会按账号限流（实测出现过 429），这时改用 GitHub 的发行版接口。 */
+        const val LATEST_API_GITHUB =
+            "https://api.github.com/repos/$REPOSITORY/releases/latest"
+
+        const val GITHUB_RELEASES = "https://github.com/$REPOSITORY/releases"
+
+        /**
+         * `releases/latest/download/<file>` 不需要 API 就能取最新清单，适合做成兜底：
+         * GitCode API 限流（429）时依次尝试 GitHub 直连与国内加速前缀。
+         * 清单与安装包仍受 sha256、包名与签名校验约束，镜像无法把 APK 换成别的内容。
+         */
+        val MANIFEST_MIRRORS =
+            listOf(
+                "https://github.com",
+                "https://ghproxy.net/https://github.com",
+                "https://gh-proxy.com/https://github.com",
+                "https://ghfast.top/https://github.com",
+            )
+
+        /** 每个镜像对应的 releases 根地址，用于拼安装包下载链接。 */
+        fun releasesBaseOf(prefix: String) = "$prefix/$REPOSITORY/releases"
+
+        fun latestManifestUrl(prefix: String) =
+            "${releasesBaseOf(prefix)}/latest/download/update.json"
 
         fun latestTag(json: String): String {
             val release = JSONObject(json)
@@ -138,8 +165,8 @@ object UpdateFiles {
     }
 }
 
-class AppUpdateRepository : java.io.Closeable {
-    private val http =
+class AppUpdateRepository internal constructor(private val http: OkHttpClient) : java.io.Closeable {
+    constructor() : this(
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
@@ -150,12 +177,25 @@ class AppUpdateRepository : java.io.Closeable {
                 // hosts.
                 if (
                     url.scheme != "https" ||
-                        url.host !in setOf("api.gitcode.com", "gitcode.com", "file-cdn.gitcode.com")
+                        url.host !in
+                            setOf(
+                                "api.gitcode.com",
+                                "gitcode.com",
+                                "file-cdn.gitcode.com",
+                                "api.github.com",
+                                "github.com",
+                                "objects.githubusercontent.com",
+                                "release-assets.githubusercontent.com",
+                                "ghproxy.net",
+                                "gh-proxy.com",
+                                "ghfast.top",
+                            )
                 )
                     throw IOException("更新下载地址不受支持")
                 chain.proceed(chain.request())
             }
             .build()
+    )
 
     private fun request(url: String) =
         Request.Builder()
@@ -164,10 +204,10 @@ class AppUpdateRepository : java.io.Closeable {
             .header("Cache-Control", "no-cache")
             .build()
 
-    private fun readMetadata(url: String): String {
+    private fun readMetadata(url: String, timeoutSeconds: Long): String {
         val call = http.newCall(request(url))
-        call.timeout().timeout(25, TimeUnit.SECONDS)
-        return call.execute().use { response ->
+        call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS)
+        return RequestScope.execute(call) { response ->
             if (!response.isSuccessful)
                 throw IOException(if (response.code == 404) "尚无可用的自动更新版本" else "无法检查更新，请稍后重试")
             response.body?.byteStream()?.use { input ->
@@ -184,22 +224,62 @@ class AppUpdateRepository : java.io.Closeable {
         }
     }
 
-    fun latest(): AppUpdate {
-        val release = readMetadata(AppUpdate.LATEST_API)
+    /** 手动检查传入已安装版本，继续寻找比当前版本更新且与本机兼容的清单。 */
+    fun latest(installedVersion: Long? = null, sdk: Int = Int.MAX_VALUE): AppUpdate {
+        val primaryTimeout = if (installedVersion == null) 25L else 8L
+        val sources = buildList<() -> AppUpdate> {
+            add { fromRelease(readMetadata(AppUpdate.LATEST_API, primaryTimeout), primaryTimeout) }
+            for (prefix in AppUpdate.MANIFEST_MIRRORS) {
+                add {
+                    fromManifest(
+                        readMetadata(AppUpdate.latestManifestUrl(prefix), 8),
+                        AppUpdate.releasesBaseOf(prefix),
+                    )
+                }
+            }
+        }
+        var best: AppUpdate? = null
+        for (source in sources) {
+            RequestScope.ensureActive()
+            val update = try {
+                source()
+            } catch (_: IOException) {
+                continue
+            }
+            if (installedVersion == null || update.newerThan(installedVersion, sdk)) return update
+            if (best == null || update.versionCode > best.versionCode) best = update
+        }
+        RequestScope.ensureActive()
+        return best ?: throw IOException("所有更新源都不可用，请稍后重试")
+    }
+
+    /** 从 API 返回的发行版 JSON 读取 tag 并下载该 tag 的清单。 */
+    private fun fromRelease(release: String, timeoutSeconds: Long): AppUpdate {
         val tag =
             try {
                 AppUpdate.latestTag(release)
             } catch (_: Exception) {
                 throw IOException("最新发行版信息格式不正确")
             }
-        val metadata = readMetadata("${AppUpdate.RELEASES}/download/$tag/update.json")
+        val releasesBase = AppUpdate.RELEASES
+        return fromManifest(readMetadata("$releasesBase/download/$tag/update.json", timeoutSeconds), releasesBase, tag)
+    }
+
+    /** 解析清单并核对包名、标签；[expectedTag] 为空表示清单已是最新版本的直链。 */
+    private fun fromManifest(
+        metadata: String,
+        releasesBase: String,
+        expectedTag: String? = null,
+    ): AppUpdate {
         if (
             runCatching { JSONObject(metadata).optString("packageName") }.getOrDefault("") ==
                 "com.hongguotv.nativeapp"
         )
             throw IOException("当前发行版仍为旧包名，果映 TV 新包名正式更新尚未发布")
         return try {
-            AppUpdate.parse(metadata).also { require(it.tag == tag) { "清单标签不匹配" } }
+            AppUpdate.parse(metadata).copy(releasesBase = releasesBase).also {
+                if (expectedTag != null) require(it.tag == expectedTag) { "清单标签不匹配" }
+            }
         } catch (_: Exception) {
             throw IOException("更新信息格式不正确")
         }

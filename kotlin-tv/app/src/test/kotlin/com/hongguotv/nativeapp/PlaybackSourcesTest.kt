@@ -5,6 +5,12 @@ import org.junit.Test
 
 class PlaybackSourcesTest {
     @Test
+    fun diagnosticDetailRetainsLastCandidateAndRegistrationResult() {
+        val detail = "G:b=200/0B/h2 P:b=200/0B/h2 P:hl=200/0B/h2 P:lf=200/0B/h2 rotated=1 reg=failed"
+        assertEquals(detail, diagnosticDetail(com.hongguotv.core.EmptyPlaybackResponseException(detail)))
+    }
+
+    @Test
     fun failureSummaryKeepsTheRealCauseWithoutLeakingAddressesOrResponseText() {
         val empty = com.hongguotv.core.EmptyPlaybackResponseException()
         assertEquals("播放信息接口返回空响应", playbackFailureSummary(empty))
@@ -33,9 +39,9 @@ class PlaybackSourcesTest {
     }
 
     @Test
-    fun noPlayableQualitySurfacesAsDeterministicVvcMessage() {
+    fun noPlayableQualitySurfacesAsActionableMessage() {
         val message =
-            "本集低档为 VVC（bytevc2）编码，电视无法解码，可尝试其他集数"
+            "本集编码在本机没有可用解码器，可尝试其他集数"
         assertEquals(message, playbackFailureSummary(NoPlayableQualityException()))
         // 包在异常链里（openStream 由 playEpisode 的包装层传递）也要能识别。
         assertEquals(message, playbackFailureSummary(java.io.IOException("wrapper", NoPlayableQualityException())))
@@ -92,9 +98,9 @@ class PlaybackSourcesTest {
     }
 
     @Test
-    fun diagnosticDetailCapsLengthAtSixtyChars() {
+    fun diagnosticDetailCapsLengthWithoutLosingLastPathAndRegistration() {
         val detail = diagnosticDetail(com.hongguotv.core.EmptyPlaybackResponseException("x".repeat(200)))
-        assertEquals(60, detail!!.length)
+        assertEquals(180, detail!!.length)
     }
 
     @Test

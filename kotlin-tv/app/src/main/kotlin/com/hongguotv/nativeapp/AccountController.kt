@@ -12,7 +12,14 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.text.InputType
 import android.util.Base64
+import android.text.Editable
+import android.text.TextWatcher
+import android.widget.ArrayAdapter
+import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
 import android.widget.Toast
 import com.hongguotv.core.*
 import java.security.KeyStore
@@ -104,19 +111,69 @@ class AccountController(private val activity: Activity, private val play: (Cloud
             .followSslRedirects(false)
             .build()
     private val client = CloudAccountClient(http)
+    // passport 短信登录沿用默认重定向策略（与网页登录的 no-redirect 客户端分开）。
+    private val phoneHttp =
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
+            .build()
     private val store = AccountStore(activity)
     @Volatile private var generation = 0
     @Volatile private var closed = false
+    private var accountRestored = false
+    private var accountRestoreFailed = false
     private var credentials: AccountCredentials? = null
     private var profile: CloudProfile? = null
     private var history = emptyList<CloudProgress>()
     private var historyLoaded = false
+    private var nextHistory: CloudAccountClient.HistoryCursor? = null
+    private val historyCallbacks = mutableListOf<(Throwable?) -> Unit>()
+    private var appendingHistory = false
+    var historyLimited = false
+        private set
+    val historyAvailable get() = signedIn && nextHistory != null && !refreshingHistory
+
+    private fun resetHistoryPages() {
+        historyCallbacks.clear()
+        nextHistory = null
+        appendingHistory = false
+        historyLimited = false
+    }
+
+    fun appendHistory(done: (Throwable?) -> Unit) {
+        val account = credentials ?: return
+        val cursor = nextHistory ?: return
+        if (closed || refreshingHistory) return
+        historyCallbacks += done
+        if (appendingHistory) return
+        appendingHistory = true
+        val token = generation
+        val seen = history.mapTo(HashSet()) { it.series.id }
+        historyWorker.execute {
+            val result = runCatching { client.historyPage(account, cursor, seen) }
+            main.post {
+                if (closed || token != generation) return@post
+                appendingHistory = false
+                result.onSuccess { batch ->
+                    history = (history + batch.items).distinctBy { it.series.id }
+                    nextHistory = batch.next
+                    historyLimited = batch.limited
+                    status = "已读取 ${history.size} 部云端观看记录"
+                }
+                historyCallbacks.toList().also { historyCallbacks.clear() }.forEach { it(result.exceptionOrNull()) }
+            }
+        }
+    }
     private val acceptedReservations = mutableSetOf<String>()
     private var favorites = FavoriteState()
     private val unconfirmedFavorites = mutableSetOf<String>()
     private var reservations = emptyMap<Boolean, ReservationState>()
     private var status = "未登录"
     private var busy = false
+    @Volatile private var taskId = 0L
+    private val historyWorker = Executors.newSingleThreadExecutor()
+    private var refreshingHistory = false
     private var lastUpload = 0L
     private var lastEpisode = ""
     private var pending: Pair<CloudProgress, Int>? = null
@@ -127,8 +184,16 @@ class AccountController(private val activity: Activity, private val play: (Cloud
 
     internal fun recommendationCredentials() = credentials?.takeIf { profile != null }
 
+    internal val recommendationLoading
+        get() = !accountRestored || (credentials != null && profile == null && (busy || refreshingHistory))
+
+    // 未确认身份时不能让临时 guest 清空已保存的账号推荐游标。
+    internal fun recommendationStartupCache(): FeedStartupCache? =
+        if (accountRestored && !accountRestoreFailed && (credentials == null || profile != null))
+            FeedStartupCache(activity) else null
+
     internal val recommendationIdentity
-        get() = "$generation:${profile?.id.orEmpty()}"
+        get() = "$generation:${profile?.id.orEmpty()}:$recommendationLoading:${accountRestored && !accountRestoreFailed}"
 
     val signedIn
         get() = credentials != null
@@ -140,7 +205,7 @@ class AccountController(private val activity: Activity, private val play: (Cloud
         get() = status
 
     val historyLoading
-        get() = busy
+        get() = refreshingHistory
 
     val historyReady
         get() = signedIn && historyLoaded
@@ -365,12 +430,13 @@ class AccountController(private val activity: Activity, private val play: (Cloud
             val saved = runCatching { store.read() }
             main.post {
                 if (closed || token != generation) return@post
+                accountRestored = true
+                accountRestoreFailed = saved.isFailure
                 credentials = saved.getOrNull()
                 status =
                     if (credentials != null) "登录态已恢复，打开账号页面刷新云端记录"
                     else if (saved.isFailure) "登录态无法读取，请重新登录" else "未登录"
-                changed()
-                if (credentials != null) refresh(false)
+                if (credentials != null) refresh(false) else changed()
             }
         }
     }
@@ -380,14 +446,8 @@ class AccountController(private val activity: Activity, private val play: (Cloud
     }
 
     private fun safeError(error: Throwable) =
-        when (error) {
-            is java.net.SocketTimeoutException -> "账号接口连接超时，请稍后重试"
-            is java.net.UnknownHostException -> "无法连接账号接口，请检查网络"
-            else ->
-                error.message.orEmpty().replace(Regex("https?://\\S+"), "[地址]").take(150).ifBlank {
-                    "账号操作失败"
-                }
-        }
+        networkErrorText(error) ?: error.message.orEmpty()
+            .replace(Regex("https?://\\S+"), "[地址]").take(150).ifBlank { "账号操作失败" }
 
     fun progress(id: String): CloudProgress? =
         if (credentials != null) history.firstOrNull { it.series.id == id } else null
@@ -406,7 +466,7 @@ class AccountController(private val activity: Activity, private val play: (Cloud
         }
         val signed = credentials != null
         val choices =
-            if (signed) arrayOf("云端继续观看（最近 50 部）", "刷新账号和云端记录", "退出红果账号")
+            if (signed) arrayOf("云端继续观看（已加载）", "刷新账号和云端记录", "退出红果账号")
             else arrayOf("使用红果 App 扫码登录", "手机号 + 验证码登录")
         showDialog(
             AlertDialog.Builder(activity)
@@ -462,54 +522,332 @@ class AccountController(private val activity: Activity, private val play: (Cloud
         }
     }
 
+    /**
+     * 手机号与验证码放在同一个对话框里：号码输入、「获取验证码」（发送后按钮倒数读秒）、
+     * 验证码输入与登录按钮，流程与手机 App 一致，避免电视上两次弹窗来回切换。
+     */
     private fun phone() {
-        input("手机号（确认后发送登录验证码）", false) { raw ->
-            val mobile =
-                runCatching { PhoneLogin.parse(raw) }
-                    .getOrElse {
-                        toast(safeError(it))
-                        return@input
+        val context = activity
+        val density = context.resources.displayMetrics.density
+        fun px(value: Int) = (value * density).toInt()
+
+        var country = "86"
+        val countryButton =
+            Button(context).apply {
+                text = "+86 ▾"
+                isAllCaps = false
+            }
+        val mobile =
+            EditText(context).apply {
+                hint = "手机号（大陆 11 位，境外不填前导 0）"
+                inputType = InputType.TYPE_CLASS_PHONE
+                isSingleLine = true
+            }
+        val mobileRow =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(
+                    countryButton,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+                addView(
+                    mobile,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
+            }
+        val code =
+            EditText(context).apply {
+                hint = "短信验证码"
+                inputType = InputType.TYPE_CLASS_NUMBER
+                isSingleLine = true
+            }
+        val send =
+            Button(context).apply {
+                text = "获取验证码"
+                isAllCaps = false
+            }
+        val hint =
+            TextView(context).apply {
+                text = "先获取验证码，再输入短信里的数字"
+                textSize = 13f
+                setPadding(0, px(8), 0, 0)
+            }
+        val row =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(
+                    code,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                addView(
+                    send,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+            }
+        val column =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(px(24), px(12), px(24), 0)
+                addView(mobileRow)
+                addView(row)
+                addView(hint)
+            }
+
+        var login: PhoneLogin? = null
+        var countdown: Runnable? = null
+        fun stopCountdown() {
+            countdown?.let(main::removeCallbacks)
+            countdown = null
+        }
+        fun startCountdown(seconds: Int) {
+            stopCountdown()
+            var left = seconds.coerceIn(1, 600)
+            val tick =
+                object : Runnable {
+                    override fun run() {
+                        if (dialog?.isShowing != true) return
+                        send.isEnabled = left <= 0
+                        send.text = if (left > 0) "${left}s 后重发" else "获取验证码"
+                        if (left > 0) {
+                            left--
+                            main.postDelayed(this, 1000)
+                        }
                     }
-            val login = WebLogin(http)
+                }
+            countdown = tick
+            send.isEnabled = false
+            send.text = "${left}s 后重发"
+            left--
+            main.postDelayed(tick, 1000)
+        }
+
+        dialog?.dismiss()
+        dialog =
+            AlertDialog.Builder(context)
+                .setTitle("手机号 + 验证码登录")
+                .setView(column)
+                .setPositiveButton("登录", null)
+                .setNegativeButton("取消", null)
+                .setOnDismissListener { stopCountdown() }
+                .create()
+                .also { it.show() }
+
+        dialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val current = login
+            val value = code.text.toString().trim()
+            if (current == null) {
+                hint.text = "请先点「获取验证码」"
+                return@setOnClickListener
+            }
+            if (!value.matches(Regex("[0-9]{4,8}"))) {
+                hint.text = "请输入 4—8 位验证码"
+                return@setOnClickListener
+            }
+            dialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
+            hint.text = "正在登录…"
             task(
-                { login.send(mobile) },
-                { sent -> code(login, sent.maskedMobile) },
+                { validatePhoneAccount(current.verify(value)).also { store.save(it.first) } },
+                { (next, account) ->
+                    dialog?.dismiss()
+                    acceptAccount(next, account)
+                },
                 { failure ->
-                    showDialog(
-                        AlertDialog.Builder(activity)
-                            .setTitle("短信登录未完成")
-                            .setMessage(safeError(failure))
-                            .setPositiveButton("改用扫码") { _, _ -> qrLogin() }
-                            .setNegativeButton("返回", null)
-                    )
+                    dialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
+                    hint.text = safeError(failure)
+                    if (failure is PhoneLogin.Failure && !failure.canRetryCode)
+                        phoneLoginFailure(failure)
+                },
+            )
+        }
+
+        countryButton.setOnClickListener {
+            pickCountryCode(context, country) { picked ->
+                country = picked
+                countryButton.text = "+$picked ▾"
+            }
+        }
+
+        send.setOnClickListener {
+            val typed = mobile.text.toString().trim()
+            val number =
+                runCatching {
+                        // 直接粘贴完整国际号码时按 +区号 解析，否则用下拉选中的区号拼接。
+                        if (typed.startsWith("+")) PhoneLogin.parse(typed)
+                        else PhoneLogin.format(country, typed)
+                    }
+                    .getOrElse {
+                        hint.text = safeError(it)
+                        return@setOnClickListener
+                    }
+            val fresh = PhoneLogin(phoneHttp)
+            stopCountdown()
+            send.isEnabled = false
+            send.text = "发送中…"
+            hint.text = "正在发送验证码…"
+            task(
+                { fresh.send(number) },
+                { sent ->
+                    login = fresh
+                    hint.text = "验证码已发送至 ${sent.maskedMobile}"
+                    startCountdown(sent.retrySeconds)
+                },
+                { failure ->
+                    send.isEnabled = true
+                    send.text = "获取验证码"
+                    hint.text = safeError(failure)
                 },
             )
         }
     }
 
-    private fun code(login: WebLogin, masked: String, error: String? = null) {
-        input("输入发送至 $masked 的验证码", true, error) { value ->
-            if (!value.matches(Regex("[0-9]{4,8}"))) {
-                code(login, masked, "请输入 4—8 位验证码")
-                return@input
+    private data class CountryCode(val code: String, val name: String)
+
+    /** 常用国家/地区区号；电视上先选再输号码，避免记格式。 */
+    private val countryCodes =
+        listOf(
+            CountryCode("86", "中国大陆"),
+            CountryCode("852", "中国香港"),
+            CountryCode("853", "中国澳门"),
+            CountryCode("886", "中国台湾"),
+            CountryCode("65", "新加坡"),
+            CountryCode("60", "马来西亚"),
+            CountryCode("62", "印度尼西亚"),
+            CountryCode("63", "菲律宾"),
+            CountryCode("66", "泰国"),
+            CountryCode("84", "越南"),
+            CountryCode("855", "柬埔寨"),
+            CountryCode("856", "老挝"),
+            CountryCode("95", "缅甸"),
+            CountryCode("81", "日本"),
+            CountryCode("82", "韩国"),
+            CountryCode("850", "朝鲜"),
+            CountryCode("91", "印度"),
+            CountryCode("92", "巴基斯坦"),
+            CountryCode("880", "孟加拉国"),
+            CountryCode("94", "斯里兰卡"),
+            CountryCode("977", "尼泊尔"),
+            CountryCode("1", "美国 / 加拿大"),
+            CountryCode("52", "墨西哥"),
+            CountryCode("55", "巴西"),
+            CountryCode("54", "阿根廷"),
+            CountryCode("56", "智利"),
+            CountryCode("57", "哥伦比亚"),
+            CountryCode("51", "秘鲁"),
+            CountryCode("44", "英国"),
+            CountryCode("33", "法国"),
+            CountryCode("49", "德国"),
+            CountryCode("39", "意大利"),
+            CountryCode("34", "西班牙"),
+            CountryCode("31", "荷兰"),
+            CountryCode("32", "比利时"),
+            CountryCode("41", "瑞士"),
+            CountryCode("43", "奥地利"),
+            CountryCode("46", "瑞典"),
+            CountryCode("47", "挪威"),
+            CountryCode("45", "丹麦"),
+            CountryCode("358", "芬兰"),
+            CountryCode("48", "波兰"),
+            CountryCode("420", "捷克"),
+            CountryCode("36", "匈牙利"),
+            CountryCode("30", "希腊"),
+            CountryCode("351", "葡萄牙"),
+            CountryCode("353", "爱尔兰"),
+            CountryCode("7", "俄罗斯 / 哈萨克斯坦"),
+            CountryCode("380", "乌克兰"),
+            CountryCode("90", "土耳其"),
+            CountryCode("972", "以色列"),
+            CountryCode("971", "阿联酋"),
+            CountryCode("966", "沙特阿拉伯"),
+            CountryCode("20", "埃及"),
+            CountryCode("27", "南非"),
+            CountryCode("234", "尼日利亚"),
+            CountryCode("254", "肯尼亚"),
+            CountryCode("61", "澳大利亚"),
+            CountryCode("64", "新西兰"),
+        )
+
+    /** 区号选择器：支持按住遥控器在列表里翻页，也能在搜索框按名称或区号过滤。 */
+    private fun pickCountryCode(
+        context: Context,
+        current: String,
+        onPick: (String) -> Unit,
+    ) {
+        val density = context.resources.displayMetrics.density
+        fun px(value: Int) = (value * density).toInt()
+        val search =
+            EditText(context).apply {
+                hint = "输入国家/地区名称或区号筛选"
+                isSingleLine = true
             }
-            task(
-                { validateAccount(login.verify(value)).also { store.save(it.first) } },
-                { (next, account) -> acceptAccount(next, account) },
-                { failure ->
-                    if (failure is PhoneLogin.Failure && !failure.canRetryCode) {
-                        showDialog(
-                            AlertDialog.Builder(activity)
-                                .setTitle("登录未完成")
-                                .setMessage(safeError(failure))
-                                .setPositiveButton("返回账号页") { _, _ -> show() }
-                                .setNeutralButton("改用扫码") { _, _ -> qrLogin() }
-                        )
-                    } else code(login, masked, safeError(failure))
-                },
-            )
+        val list = ListView(context)
+        fun label(rows: List<CountryCode>) = rows.map { "${it.name}  +${it.code}" }
+        var rows = countryCodes.sortedBy { if (it.code == current) "" else it.name }
+        list.adapter =
+            ArrayAdapter(context, android.R.layout.simple_list_item_1, label(rows))
+        var picker: AlertDialog? = null
+        search.addTextChangedListener(
+            object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(editable: Editable?) {
+                    val query = editable?.toString().orEmpty().trim()
+                    rows =
+                        countryCodes
+                            .filter {
+                                query.isEmpty() ||
+                                    it.name.contains(query) ||
+                                    it.code.startsWith(query.removePrefix("+"))
+                            }
+                            .sortedBy { if (it.code == current) "" else it.name }
+                    list.adapter =
+                        ArrayAdapter(context, android.R.layout.simple_list_item_1, label(rows))
+                }
+            }
+        )
+        list.setOnItemClickListener { _, _, position, _ ->
+            rows.getOrNull(position)?.let { onPick(it.code) }
+            picker?.dismiss()
         }
+        val column =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(px(20), px(8), px(20), 0)
+                addView(search)
+                addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(260)))
+            }
+        picker =
+            AlertDialog.Builder(context)
+                .setTitle("选择国家/地区区号（当前 +$current）")
+                .setView(column)
+                .setNegativeButton("取消", null)
+                .create()
+        picker.show()
     }
+
+    /** 需要重新发码或改用扫码时才打断用户；可重试的错误留在面板里显示。 */
+    private fun phoneLoginFailure(failure: PhoneLogin.Failure) {
+        showDialog(
+            AlertDialog.Builder(activity)
+                .setTitle("登录未完成")
+                .setMessage(safeError(failure))
+                .setPositiveButton("返回账号页") { _, _ -> show() }
+                .setNeutralButton("改用扫码") { _, _ -> qrLogin() }
+        )
+    }
+
+    /**
+     * App 通道在 passport 阶段已把这台设备写进会话，账号请求必须继续用同一 device_id/iid；
+     * 再注册一次新设备会让签名与登录会话不匹配。
+     */
+    private fun validatePhoneAccount(
+        credentials: AccountCredentials
+    ): Pair<AccountCredentials, CloudProfile> = credentials to client.profile(credentials)
 
     private fun validateAccount(web: AccountCredentials): Pair<AccountCredentials, CloudProfile> {
         val device = client.registerDevice() ?: throw java.io.IOException("账号设备初始化失败")
@@ -519,15 +857,19 @@ class AccountController(private val activity: Activity, private val play: (Cloud
     }
 
     private fun acceptAccount(next: AccountCredentials, account: CloudProfile) {
+        accountRestored = true
+        accountRestoreFailed = false
         credentials = next
         profile = account
         history = emptyList()
+        resetHistoryPages()
         historyLoaded = false
         favorites = FavoriteState()
         unconfirmedFavorites.clear()
         reservations = emptyMap()
         acceptedReservations.clear()
         generation++
+        refreshingHistory = false
         status = "已登录，正在读取云端记录"
         lastUpload = 0
         lastEpisode = ""
@@ -540,10 +882,28 @@ class AccountController(private val activity: Activity, private val play: (Cloud
     }
 
     private fun qrLogin() {
+        if (closed || busy) return
         val login = WebLogin(http)
+        val loadingId = taskId + 1
+        fun cancelLoading() {
+            if (taskId != loadingId || !busy) return
+            login.cancel()
+            taskId++
+            busy = false
+            status = "已取消扫码登录"
+        }
+        showDialog(
+            AlertDialog.Builder(activity)
+                .setTitle("正在获取登录二维码…")
+                .setNegativeButton("取消") { _, _ -> cancelLoading() }
+                .setOnCancelListener { cancelLoading() }
+        )
+        val loadingDialog = dialog
         task(
             { login.qr() },
             { qr ->
+                loadingDialog?.setOnCancelListener(null)
+                loadingDialog?.dismiss()
                 val bitmap =
                     android.graphics.BitmapFactory.decodeByteArray(qr.image, 0, qr.image.size)
                 if (bitmap == null) {
@@ -668,6 +1028,15 @@ class AccountController(private val activity: Activity, private val play: (Cloud
                 }
                 main.postDelayed({ poll() }, 1500)
             },
+            { error ->
+                showDialog(
+                    AlertDialog.Builder(activity)
+                        .setTitle("获取二维码失败")
+                        .setMessage(safeError(error))
+                        .setPositiveButton("重试") { _, _ -> qrLogin() }
+                        .setNegativeButton("返回", null)
+                )
+            },
         )
     }
 
@@ -678,13 +1047,13 @@ class AccountController(private val activity: Activity, private val play: (Cloud
     ) {
         if (busy || closed) return
         busy = true
+        val currentTask = ++taskId
         val token = generation
-        toast("正在连接红果账号…")
         worker.execute {
-            if (closed || token != generation) return@execute
+            if (closed || token != generation || currentTask != taskId) return@execute
             val result = runCatching(action)
             main.post {
-                if (closed || token != generation) return@post
+                if (closed || token != generation || currentTask != taskId) return@post
                 busy = false
                 result.onSuccess(success).onFailure {
                     status = safeError(it)
@@ -696,27 +1065,49 @@ class AccountController(private val activity: Activity, private val play: (Cloud
 
     private fun refresh(showResult: Boolean) {
         val account = credentials ?: return
-        if (busy || closed) return
+        if (refreshingHistory || appendingHistory || busy || closed) return
+        refreshingHistory = true
         status = "正在读取账号观看历史…"
-        task(
-            { client.profile(account) to client.history(account) },
-            { (user, rows) ->
-                profile = user
-                historyLoaded = true
-                history =
-                    rows.distinctBy { it.series.id }.sortedByDescending { it.updatedAt }.take(50)
-                status = "已读取 ${rows.size} 部云端观看记录"
-                changed()
-                if (showResult) {
-                    toast(status)
-                    show()
+        val token = generation
+        val original = history
+        historyWorker.execute {
+            if (closed || token != generation) return@execute
+            val result = runCatching {
+                val user = client.profile(account)
+                // 身份已确认即可恢复推荐，慢速历史请求不再阻塞首屏。
+                main.post {
+                    if (!closed && token == generation) {
+                        val initialProfile = profile == null
+                        profile = user
+                        if (initialProfile) changed()
+                    }
                 }
-            },
-            {
+                if (closed || token != generation) return@execute
+                client.historyPage(account)
+            }
+            main.post {
+                if (closed || token != generation) return@post
+                refreshingHistory = false
+                result.onSuccess { batch ->
+                    val rows = batch.items
+                    nextHistory = batch.next
+                    historyLimited = batch.limited
+                    // 保留刷新期间刚上传的播放进度。
+                    val updates = if (history === original) emptyList() else history.filter { it !in original }
+                    history = (updates + rows).distinctBy { it.series.id }.sortedByDescending { it.updatedAt }
+                    historyLoaded = true
+                    status = "已读取 ${rows.size} 部云端观看记录"
+                    if (showResult) {
+                        toast(status)
+                        if (!showing) show()
+                    }
+                }.onFailure {
+                    status = safeError(it)
+                    toast(status)
+                }
                 changed()
-                toast(safeError(it))
-            },
-        )
+            }
+        }
         changed()
     }
 
@@ -743,11 +1134,15 @@ class AccountController(private val activity: Activity, private val play: (Cloud
     }
 
     private fun logout() {
+        accountRestored = true
+        accountRestoreFailed = false
         generation++
+        refreshingHistory = false
         busy = false
         credentials = null
         profile = null
         history = emptyList()
+        resetHistoryPages()
         historyLoaded = false
         favorites = FavoriteState()
         unconfirmedFavorites.clear()
@@ -774,7 +1169,6 @@ class AccountController(private val activity: Activity, private val play: (Cloud
         history =
             (listOf(progress.copy(episodeCount = episodes)) +
                     history.filterNot { it.series.id == progress.series.id })
-                .take(50)
         changed()
         pending = progress to episodes
         lastProgress = pending
@@ -821,6 +1215,7 @@ class AccountController(private val activity: Activity, private val play: (Cloud
             http.connectionPool.evictAll()
             http.dispatcher.executorService.shutdown()
         }
+        historyWorker.shutdownNow()
         worker.shutdown()
     }
 }

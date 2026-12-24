@@ -48,6 +48,16 @@ internal object AccountCredentialsParser {
 
 data class CloudProfile(val id: String, val nickname: String)
 
+/**
+ * 会话有效，但这个手机号还没有红果阅读业务账号（`biz_user_id` 为空）。
+ *
+ * 2026-11-03 实机：三个手机号里两个老账号可登录，一个新的号短信登录成功、会话也拿到了，
+ * 但 `/reading/user/info/v1/` 返回的 `biz_user_id` 为空——该号从未在红果 App 侧建立账号资料。
+ * 与客户端登录链路无关，提示应先到官方 App 登录一次。
+ */
+class AccountNotProvisionedException :
+    IOException("该手机号还没有红果账号资料，请先用官方红果 App 登录一次再回来试（或改用扫码）")
+
 data class CloudProgress(
     val series: Series,
     val episodeId: String,
@@ -56,7 +66,11 @@ data class CloudProgress(
     val duration: Long,
     val updatedAt: Long,
     val episodeCount: Int = 0,
+    val progressRate: Double? = null,
 )
+
+internal class EmptyAccountResponseException(val detail: String) :
+    IOException("账号接口返回空响应，请稍后重试")
 
 internal fun cloudResponse(response: okhttp3.Response): String {
     if (!response.isSuccessful) throw IOException("账号请求失败（HTTP ${response.code}）")
@@ -74,7 +88,10 @@ internal fun cloudResponse(response: okhttp3.Response): String {
     val bytes = out.toByteArray()
     if (bytes.size > limit) throw IOException("账号接口响应过大")
     val text = String(bytes, Charsets.UTF_8)
-    if (text.isBlank()) throw IOException("账号接口返回空响应，请稍后重试")
+    if (text.isBlank()) {
+        val protocol = if (response.protocol == okhttp3.Protocol.HTTP_2) "h2" else "h1"
+        throw EmptyAccountResponseException("HTTP ${response.code}/${bytes.size}B/$protocol")
+    }
     return text
 }
 
@@ -141,7 +158,19 @@ class CloudAccountClient(private val http: OkHttpClient) {
                 http.newBuilder().retryOnConnectionFailure(false).build()
             else http
         return transport.newCall(request.build()).execute().use { response ->
-            val json = JSONObject(cloudResponse(response))
+            val text = try {
+                cloudResponse(response)
+            } catch (error: EmptyAccountResponseException) {
+                // 只暴露固定阶段与传输结果，不携带请求地址、账号、Cookie 或设备身份。
+                val stage = when (path) {
+                    "/reading/user/info/v1/" -> "账号资料"
+                    "/reading/bookapi/read_progress/list/v1/" -> "云端历史列表"
+                    "/reading/bookapi/multi-detail/v1/" -> "云端剧集资料"
+                    else -> "账号"
+                }
+                throw IOException("${stage}接口返回空响应（${error.detail}），可刷新重试；持续失败可尝试重新登录")
+            }
+            val json = JSONObject(text)
             val code = json.optInt("code", -1)
             if (code != 0) throw IOException("账号接口不可用（错误码 $code），请重新登录或稍后重试")
             json
@@ -153,23 +182,54 @@ class CloudAccountClient(private val http: OkHttpClient) {
             json(credentials, "/reading/user/info/v1/").optJSONObject("data")
                 ?: throw IOException("账号资料为空")
         val id = data.str("biz_user_id")
-        if (id.isBlank()) throw IOException("登录态未通过账号验证，请重新登录")
+        if (id.isBlank()) throw AccountNotProvisionedException()
         return CloudProfile(id, data.str("user_name").ifBlank { "红果用户" })
     }
 
-    fun history(credentials: AccountCredentials): List<CloudProgress> {
-        val data =
-            json(
-                credentials,
-                "/reading/bookapi/read_progress/list/v1/",
-                mapOf("book_types" to "2", "limit" to "50"),
-            )
-        val rows =
-            data.optJSONArray("video_data")
-                ?: data.optJSONObject("data")?.optJSONArray("video_data")
-                ?: throw IOException("云端历史数据格式已变化")
-        val progress = parseProgress(rows)
-        if (progress.isEmpty()) return emptyList()
+    data class HistoryCursor(val offset: Int, val token: String? = null, val expand: Boolean = false)
+    data class HistoryPage(val items: List<CloudProgress>, val next: HistoryCursor?, val limited: Boolean)
+
+    fun history(credentials: AccountCredentials) = historyPage(credentials).items
+
+    fun historyPage(
+        credentials: AccountCredentials,
+        cursor: HistoryCursor = HistoryCursor(0),
+        seen: Set<String> = emptySet(),
+    ): HistoryPage {
+        val limit = if (cursor.expand) cursor.offset + 50 else 50
+        val params = mutableMapOf("book_types" to "2", "limit" to limit.toString())
+        if (cursor.token != null) params["cursor"] = cursor.token
+        else if (!cursor.expand && cursor.offset > 0) params["offset"] = cursor.offset.toString()
+        val raw = json(credentials, "/reading/bookapi/read_progress/list/v1/", params)
+        val data = if (raw.has("video_data")) raw else raw.optJSONObject("data") ?: raw
+        val rows = data.optJSONArray("video_data") ?: throw IOException("云端历史数据格式已变化")
+        val progress = parseProgress(rows).filterNot { it.series.id in seen }
+        val more = when (data.optString("has_more")) {
+            "1", "true" -> true
+            "0", "false" -> false
+            else -> null
+        }
+        // 无游标且偏移请求重复首页时，仅尝试一次扩大窗口，避免无限重复请求。
+        if (progress.isEmpty() && rows.length() > 0) {
+            if (cursor.offset > 0 && cursor.token == null && !cursor.expand)
+                return historyPage(credentials, cursor.copy(expand = true), seen)
+            return HistoryPage(emptyList(), null, true)
+        }
+        val token = data.optString("next_cursor").takeUnless { it.isBlank() || it == "null" || it == "0" }
+        val offset = data.optInt("next_offset", -1).takeIf { it > cursor.offset }
+        val next = when {
+            more == false || rows.length() == 0 -> null
+            token != null && token != cursor.token -> HistoryCursor(cursor.offset + rows.length(), token)
+            offset != null -> HistoryCursor(offset)
+            more == true || rows.length() >= limit ->
+                HistoryCursor(if (cursor.expand) rows.length() else cursor.offset + rows.length(), expand = cursor.expand)
+            else -> null
+        }
+        return HistoryPage(progress.chunked(50).flatMap { historyDetails(credentials, it) }, next,
+            more == true && next == null)
+    }
+
+    private fun historyDetails(credentials: AccountCredentials, progress: List<CloudProgress>): List<CloudProgress> {
         val details =
             json(
                     credentials,
@@ -206,7 +266,7 @@ class CloudAccountClient(private val http: OkHttpClient) {
      * read the shelf back before reporting success.
      */
     fun setFavorite(credentials: AccountCredentials, seriesId: String, add: Boolean) {
-        require(seriesId.matches(Regex("[0-9]{1,30}"))) { "剧集编号无效" }
+        require(seriesId.matches(VidFormat.PATTERN)) { "剧集编号无效" }
         val entry =
             JSONObject()
                 .put("book_id", seriesId)
@@ -302,8 +362,8 @@ class CloudAccountClient(private val http: OkHttpClient) {
 
     fun upload(credentials: AccountCredentials, progress: CloudProgress, episodeCount: Int) {
         require(
-            progress.series.id.matches(Regex("[0-9]{1,30}")) &&
-                progress.episodeId.matches(Regex("[0-9]{1,30}"))
+            progress.series.id.matches(VidFormat.PATTERN) &&
+                progress.episodeId.matches(VidFormat.PATTERN)
         )
         val entry =
             JSONObject()
@@ -360,7 +420,7 @@ class CloudAccountClient(private val http: OkHttpClient) {
                         row.str("series_title")
                             .ifBlank { video.str("title") }
                             .ifBlank { row.str("book_name") }
-                    if (!id.matches(Regex("[0-9]{1,30}")) || title.isBlank()) return@mapNotNull null
+                    if (!id.matches(VidFormat.PATTERN) || title.isBlank()) return@mapNotNull null
                     val cover =
                         row.str("series_cover_url")
                             .ifBlank { video.str("cover") }
@@ -429,11 +489,11 @@ class CloudAccountClient(private val http: OkHttpClient) {
                         // series ID.
                         // Namespace that key so it can never be mistaken for a playback ID.
                         val id =
-                            if (seriesId.matches(Regex("[0-9]{1,30}"))) seriesId
+                            if (seriesId.matches(VidFormat.PATTERN)) seriesId
                             else if (
                                 !online &&
                                     video === row &&
-                                    row.str("item_id").matches(Regex("[0-9]{1,30}"))
+                                    row.str("item_id").matches(VidFormat.PATTERN)
                             )
                                 "reservation:" + row.str("item_id")
                             else return@mapNotNull null
@@ -483,7 +543,7 @@ class CloudAccountClient(private val http: OkHttpClient) {
                 .mapNotNull { row ->
                     val id = row.str("series_id").ifEmpty { row.str("book_id") }
                     val episode = row.str("vid")
-                    if (!id.matches(Regex("[0-9]{1,30}")) || !episode.matches(Regex("[0-9]{1,30}")))
+                    if (!id.matches(VidFormat.PATTERN) || !episode.matches(VidFormat.PATTERN))
                         return@mapNotNull null
                     val stamp =
                         row.optLong("last_watch_time").let {
@@ -496,7 +556,8 @@ class CloudAccountClient(private val http: OkHttpClient) {
                         row.optLong("current_play_time").coerceAtLeast(0),
                         row.optLong("current_total_time").coerceAtLeast(0),
                         stamp,
-                        row.optInt("episode_count").coerceAtLeast(0),
+                        EpisodeSummary.total(episodeBadge(row)),
+                        row.optDouble("progress_rate").takeIf { it in 0.0..1.0 },
                     )
                 }
                 .distinctBy { it.series.id }
