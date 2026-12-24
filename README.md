@@ -1,5 +1,7 @@
 # 果映 TV · 红果短剧 TV 版
 
+本分支还提供 [果映手机版使用说明](kotlin-tv/PHONE.md)。手机版支持红果登录、账号收藏与历史、进度同步、其他季与相关作品、跨季连播、完整本机历史筛选和独立设置。手机与 TV 使用不同包名，需分别安装和登录。
+
 为 Android 电视和电视盒子设计的非官方红果短剧客户端。支持 **Android 6.0 及以上**，用遥控器就能找剧、选集、接着看。
 
 **[下载最新 TV 安装包](https://github.com/tsukiyo-zero/hongguoTV/releases/latest)** · [GitCode 下载](https://gitcode.com/tsukiyo-zero/hongguoTV/releases) · [遥控器操作](#遥控器操作) · [果映伴机](#果映伴机) · [常见问题](#常见问题)

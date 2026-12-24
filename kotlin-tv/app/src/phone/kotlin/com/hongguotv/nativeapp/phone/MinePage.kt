@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.phone
 
-// 我的：继续观看（本机进度）、我的收藏、默认清晰度。手机版始终连播下一集。
+// 本机收藏和账号记录分开显示，退出登录保留本机数据。
 
 import android.app.AlertDialog
 import android.view.Gravity
@@ -11,7 +11,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
-import com.hongguotv.core.PlaybackQuality
+
 
 internal class MinePage(host: PhoneActivity) : PhonePage(host) {
     private val body = host.column().apply { setPadding(0, host.dp(12), 0, host.dp(24)) }
@@ -20,6 +20,8 @@ internal class MinePage(host: PhoneActivity) : PhonePage(host) {
             setBackgroundColor(PhoneStyle.background)
             addView(body)
         }
+
+    override fun onLibraryChanged() = render()
 
     override fun onShow() = render()
 
@@ -38,7 +40,15 @@ internal class MinePage(host: PhoneActivity) : PhonePage(host) {
             return
         }
         val library = host.library
+        val account = host.account
+        setting("红果账号", if (account.signedIn) account.accountLabel else "登录") { account.show() }
+        setting("设置", "播放与账号") { host.push(SettingsPage(host)) }
+        if (account.signedIn) {
+            setting("账号历史", "云端续播") { host.push(LibraryPage(host, Shelf.CLOUD)) }
+            setting("账号收藏", "管理") { host.push(LibraryPage(host, Shelf.FAVORITES)) }
+        }
         val history = library.history()
+        setting("本机历史 · ${history.size}", "全部记录") { host.push(LibraryPage(host, Shelf.LOCAL)) }
         section("继续观看", if (history.isNotEmpty()) "清空" else null) {
             AlertDialog.Builder(host).setMessage("清空本机全部观看记录？收藏会保留。")
                 .setPositiveButton("清空") { _, _ ->
@@ -51,7 +61,7 @@ internal class MinePage(host: PhoneActivity) : PhonePage(host) {
         else {
             val strip = host.row().apply { setPadding(host.dp(16), 0, host.dp(8), 0) }
             val width = host.dp(104)
-            history.take(30).forEach { progress ->
+            history.take(8).forEach { progress ->
                 val card = PosterCard(host)
                 card.sizeFor(width)
                 card.title.text = progress.series.title
@@ -67,7 +77,7 @@ internal class MinePage(host: PhoneActivity) : PhonePage(host) {
                         },
                         frame(-1, host.dp(3), Gravity.BOTTOM),
                     )
-                card.setOnClickListener { host.play(progress.series) }
+                card.setOnClickListener { host.play(progress.series, source = ResumeSource.LOCAL) }
                 card.setOnLongClickListener {
                     AlertDialog.Builder(host).setTitle(progress.series.title)
                         .setItems(arrayOf("查看详情", "删除这条记录")) { _, which ->
@@ -88,7 +98,7 @@ internal class MinePage(host: PhoneActivity) : PhonePage(host) {
         }
 
         val favorites = library.favorites()
-        section("我的收藏 · ${favorites.size}")
+        section("本机收藏 · ${favorites.size}")
         if (favorites.isEmpty()) empty("在推荐页或详情页点「收藏」，喜欢的剧会出现在这里")
         else {
             val columns = 3
@@ -121,23 +131,6 @@ internal class MinePage(host: PhoneActivity) : PhonePage(host) {
             }
         }
 
-        section("播放")
-        setting("最高清晰度", "${library.maxQuality}P") {
-            val options = PlaybackQuality.options
-            AlertDialog.Builder(host).setTitle("最高清晰度")
-                .setSingleChoiceItems(options.map { "${it}P" }.toTypedArray(), options.indexOf(library.maxQuality)) { dialog, index ->
-                    library.maxQuality = options[index]
-                    dialog.dismiss()
-                    render()
-                }.show()
-        }
-        body.addView(
-            host.label("观看记录与收藏只保存在本机 · 果映手机版", 12f, PhoneStyle.muted).apply {
-                gravity = Gravity.CENTER
-                setPadding(0, host.dp(24), 0, 0)
-            },
-            lp(),
-        )
     }
 
     private fun empty(message: String) =

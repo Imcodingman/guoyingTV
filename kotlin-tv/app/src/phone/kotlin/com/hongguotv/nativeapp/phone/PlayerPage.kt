@@ -33,7 +33,8 @@ import com.hongguotv.core.Detail
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.core.RemoteVideo
-import com.hongguotv.core.ResumePlayback
+import com.hongguotv.core.CloudProgress
+import com.hongguotv.core.RelatedWorks
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.CodecCapabilities
 import com.hongguotv.nativeapp.NoPlayableQualityException
@@ -48,9 +49,10 @@ import kotlin.math.abs
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class PlayerPage(
     host: PhoneActivity,
-    private val series: Series,
+    private var series: Series,
     private var detail: Detail?,
     private val requestedEpisode: Int?,
+    private val source: ResumeSource,
 ) : PhonePage(host) {
     private val player =
         ExoPlayer.Builder(host, DefaultRenderersFactory(host).setEnableDecoderFallback(true))
@@ -74,6 +76,9 @@ internal class PlayerPage(
         TvSocial(host, { player }, { detail?.episodes?.getOrNull(episode)?.let { series.id to it } })
     private val danmakuLayer = FrameLayout(host)
     private var comments: CommentSheet? = null
+    private val seasonWork = PageWork(host)
+    private var switchingSeason = false
+    private val autoNext get() = !host.library.isLoaded || host.library.autoNext
     private var episode = 0
     private var video: RemoteVideo? = null
     private var quality = ""
@@ -169,8 +174,12 @@ internal class PlayerPage(
                         Player.STATE_ENDED -> {
                             saveProgress(completed = true)
                             val data = detail ?: return
-                            if (episode < data.episodes.lastIndex) playEpisode(episode + 1, 0)
-                            else status.text = "已经是最后一集"
+                            when (endAction(visible && !userPaused, autoNext, episode < data.episodes.lastIndex,
+                                host.library.isLoaded && host.library.seasonAutoplay)) {
+                                EndAction.NEXT_EPISODE -> playEpisode(episode + 1, 0)
+                                EndAction.NEXT_SEASON -> continueSeason(data)
+                                EndAction.STOP -> stopAtEnd("本集已结束")
+                            }
                         }
                     }
                     paintPlay()
@@ -264,6 +273,7 @@ internal class PlayerPage(
 
                 override fun onStopTrackingTouch(bar: SeekBar) {
                     dragging = false
+                    cancelSeason()
                     if (player.duration > 0) player.seekTo(player.duration * bar.progress / 1000)
                     scheduleHide()
                 }
@@ -310,7 +320,7 @@ internal class PlayerPage(
             return
         }
         work.run(
-            { host.repository.detail(series.id) },
+            { host.repository.detail(series) },
             { result ->
                 detail = result
                 start(result)
@@ -324,12 +334,56 @@ internal class PlayerPage(
             showFailure("这部剧暂时没有可播放的剧集", null)
             return
         }
-        val local = if (host.library.isLoaded) host.library.progress(series.id) else null
-        val target =
-            requestedEpisode?.let { com.hongguotv.core.ResumeTarget(it.coerceIn(0, data.episodes.lastIndex), if (local?.episodeIndex == it && local.completed.not()) local.position else 0) }
-                ?: ResumePlayback.target(data.episodes, local?.episodeId, local?.position ?: 0, local?.completed == true)
+        val resume = host.resume(data, source)
+        val target = requestedEpisode?.coerceIn(0, data.episodes.lastIndex)?.let {
+            com.hongguotv.core.ResumeTarget(it, resume.positionFor(it))
+        } ?: resume.target
         if (host.library.isLoaded) host.library.observeFavorite(series.id, data.episodes.size, System.currentTimeMillis(), acknowledge = true)
         playEpisode(target.index, target.position)
+    }
+
+    private fun stopAtEnd(message: String) {
+        cancelSeason()
+        player.pause()
+        userPaused = true
+        status.text = message
+        showControls(true)
+        paintPlay()
+    }
+
+    private fun cancelSeason() {
+        if (!switchingSeason) return
+        switchingSeason = false
+        seasonWork.cancel()
+        retry.visibility = View.GONE
+        status.text = ""
+    }
+
+    private fun continueSeason(current: Detail) {
+        if (switchingSeason) return
+        switchingSeason = true
+        status.text = "正在查找下一季…"
+        retry.removeAllViews()
+        retry.addView(host.pill("取消跨季连播") { stopAtEnd("本季已结束") })
+        retry.visibility = View.VISIBLE
+        seasonWork.run({
+            val next = RelatedWorks.nextSeason(current.series, host.repository.related(current.series.id))
+            next?.let { host.repository.detail(it.series) }
+        }, { next ->
+            cancelSeason()
+            if (!visible || detail !== current || player.playbackState != Player.STATE_ENDED) return@run
+            if (next == null || next.episodes.isEmpty()) {
+                stopAtEnd("未找到可连播的下一季")
+                return@run
+            }
+            // 切换前已保存上一季末集，避免把旧播放器的位置记到新一季。
+            ready = false
+            series = next.series
+            detail = next
+            host.library.observeFavorite(series.id, next.episodes.size, System.currentTimeMillis(), acknowledge = true)
+            playEpisode(0, 0)
+            flashEpisode("正在播放《${series.title}》")
+        }, { stopAtEnd("下一季加载失败，可在详情页手动选择") })
     }
 
     private fun maxQuality() = if (host.library.isLoaded) host.library.maxQuality else 720
@@ -351,7 +405,7 @@ internal class PlayerPage(
      */
     private fun maybePreloadNext(now: Long) {
         val data = detail ?: return
-        if (!ready || failed || !player.isPlaying || nextIndex >= 0 || episode >= data.episodes.lastIndex) return
+        if (!autoNext || !ready || failed || !player.isPlaying || nextIndex >= 0 || episode >= data.episodes.lastIndex) return
         if (now - readyAt < 3000 || now < preloadRetryAt || preloadAttempts >= 3) return
         val remaining = player.duration - player.currentPosition
         if (player.totalBufferedDuration < 8000 && remaining > 45000) return
@@ -448,8 +502,9 @@ internal class PlayerPage(
 
     private fun playEpisode(index: Int, position: Long, automatic: Boolean = false) {
         val data = detail ?: return
+        cancelSeason()
         if (!automatic) autoRetries = 0
-        if (ready) saveProgress()
+        if (ready && player.playbackState != Player.STATE_ENDED) saveProgress(force = true)
         // 手动切到已预加载的下一集：直接跳到播放列表下一项，无需重新取地址。
         if (index == nextIndex && nextVideo != null && position == 0L && !failed && player.hasNextMediaItem()) {
             closePanel()
@@ -557,11 +612,12 @@ internal class PlayerPage(
 
     private fun togglePause() {
         if (failed || !ready) return
+        cancelSeason()
         userPaused = player.playWhenReady
         player.playWhenReady = !userPaused
         if (player.playbackState == Player.STATE_ENDED && !userPaused) player.seekTo(0)
         centerPause.visibility = if (userPaused) View.VISIBLE else View.GONE
-        if (userPaused) saveProgress()
+        if (userPaused) saveProgress(force = true)
         paintPlay()
         scheduleHide()
     }
@@ -596,10 +652,10 @@ internal class PlayerPage(
         return "%02d:%02d".format(seconds / 60, seconds % 60)
     }
 
-    private fun saveProgress(completed: Boolean = false) {
+    private fun saveProgress(completed: Boolean = false, force: Boolean = false) {
         val data = detail ?: return
         if (!ready || !host.library.isLoaded || episode !in data.episodes.indices) return
-        host.library.save(
+        val progress =
             WatchProgress(
                 data.series.copy(
                     title = series.title,
@@ -612,6 +668,14 @@ internal class PlayerPage(
                 completed || player.playbackState == Player.STATE_ENDED,
                 System.currentTimeMillis(),
             )
+        host.library.save(progress)
+        val finished = progress.completed && episode == data.episodes.lastIndex &&
+            !progress.series.badge.contains("更新至")
+        host.library.setWatched(series.id, finished)
+        host.account.upload(
+            CloudProgress(progress.series, progress.episodeId, episode, progress.position,
+                progress.duration, progress.updatedAt),
+            data.episodes.size, force || progress.completed || !player.isPlaying || !visible,
         )
     }
 
@@ -752,6 +816,7 @@ internal class PlayerPage(
 
     override fun onHide() {
         visible = false
+        if (switchingSeason) stopAtEnd("本季已结束")
         saveProgress()
         player.pause()
         social.foreground(false)
@@ -765,7 +830,8 @@ internal class PlayerPage(
     override fun destroy() {
         super.destroy()
         isDestroyed = true
-        saveProgress()
+        cancelSeason()
+        if (visible) saveProgress(force = true)
         discardNext()
         closePanel()
         social.destroy()
@@ -823,3 +889,13 @@ internal class EpisodeGrid(
         if (index in 0 until count) adapter.notifyItemChanged(index)
     }
 }
+
+internal enum class EndAction { STOP, NEXT_EPISODE, NEXT_SEASON }
+
+internal fun endAction(active: Boolean, autoNext: Boolean, hasNext: Boolean, acrossSeasons: Boolean) =
+    when {
+        !active || !autoNext -> EndAction.STOP
+        hasNext -> EndAction.NEXT_EPISODE
+        acrossSeasons -> EndAction.NEXT_SEASON
+        else -> EndAction.STOP
+    }

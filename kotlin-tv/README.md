@@ -1,5 +1,7 @@
 # 果映 TV 原生客户端
 
+本分支的 `phone` 变体使用独立的竖屏界面和包名。账号、云端续播、历史筛选及多季匹配复用 TV 版逻辑。构建、使用方式及限制见 [手机版说明](PHONE.md)。
+
 工程：Kotlin + Android View + Media3。最低 Android 6.0 / API 23；compileSdk、targetSdk 为 36。安装标识 `io.github.tsukiyo_zero.guoyingtv`，与旧原生包 `com.hongguotv.nativeapp`、React Native 包 `com.hongguotv` 的数据独立。Kotlin namespace 暂保留旧命名，Manifest 使用完整 Activity 类名，真正安装标识以 APK 的 applicationId 为准。
 
 当前正式版本为果映 TV 0.1.46 / versionCode 87，使用新包名。旧包名的 0.1.46 / 48 保留历史发布记录；新包需单独安装，不能覆盖旧包名；本机数据与登录态不自动迁移。备份恢复底层代码仍在，但当前设置页未接入入口，尚不能提供完整的图形迁移流程；重新登录后可获取账户内容。本机记录与账户内容不同，不能据此宣称本机记录已迁移。保持原签名与 Android 6 v1。
